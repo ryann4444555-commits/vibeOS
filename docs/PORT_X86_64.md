@@ -94,16 +94,20 @@ Each phase must build and pass in `qemu-system-x86_64 -accel kvm -cpu host -disp
    - Strict 4 KiB W^X 4-level paging (`arch/x86_64/mmu.rs`): `.text` R+X, `.rodata` R+NX, `.data`/`.bss` RW+NX, direct map RW+NX, `IOREMAP_BASE` UC MMIO mapping, AP trampoline `0x8000` R+X / mailbox `0x9000` RW+NX.
    - Zero-alloc ACPI RSDP/RSDT/XSDT/MADT parser (`arch/x86_64/acpi.rs`), LAPIC/IOAPIC + 8259 PIC masking (`apic.rs`), PIT ch2-calibrated tickless one-shot LAPIC timer (`timer.rs`, `ticks_per_ms=62428`), and IDT IRQ stubs (`0x40`/`0x41`/`0xFF`) + `idt::reload()`.
    - Cooperative callee-saved context switch (`context.rs`), FXSAVE/FXRSTOR FPU init (`fpu.rs`), and INIT-SIPI-SIPI AP bring-up (`smp.rs`, `online cpus=2/2` on QEMU `q35`).
-3. **Phase 3 — Userspace & `vibe-rt`**
-   - `STAR`/`LSTAR`/`SFMASK` MSR setup + `SWAPGS` syscall trampoline.
-   - `libs/rt/src/sys.rs` `cfg(target_arch = "x86_64")` `syscall` + `ud2`.
-   - `proc/elf.rs` accepting `EM_X86_64` (62) and `proc/usercopy.rs` with `SMAP`/`stac`/`clac` (or page-fault fixup table).
-   - Gate ARM-specific tests in `user/tests/` behind `#[cfg(target_arch = "aarch64")]`.
-   - Boot `/bin/init` + `/bin/sh` over serial console on KVM.
-4. **Phase 4 — VirtIO-PCI & Graphical Desktop**
+3. **Phase 3 — Userspace & `vibe-rt`** *(verified GREEN in GitHub Actions CI run `50898803407`, commit `f9707ae`, `-smp 2`)*
+   - GDT reordered for `IA32_STAR`/`SYSRET` (`0x08` KCS, `0x10` KDS, `0x18` UDS `0x1B`, `0x20` UCS `0x23`, `0x28` TSS 16-byte with `IST1` `#DF`, `A=1` pre-set) + `gdt::set_kernel_rsp0()`.
+   - Per-CPU `IA32_GS_BASE` / `IA32_KERNEL_GS_BASE` pool (`arch/x86_64/percpu.rs`, zero `static mut`).
+   - `EFER.SCE`, `IA32_STAR`/`LSTAR`/`SFMASK` (`TF|IF|DF|NT|AC`), `SWAPGS` `syscall_entry` with canonical lower-half `rcx` check before `sysretq` + `iretq` fallback for `TF`/`RF` (`arch/x86_64/syscall.rs`).
+   - Real Ring-3 execution self-test (`DEBUG_WRITE`, `NOP`, `PROCESS_EXIT(42)`) on strict W^X `PTE_USER` pages in PML4 slot 1 (`x86_64: hello from ring3 via syscall`, `x86_64: ring3 syscall ok`, `vibeOS x86_64: phase3 ok`).
+   - `proc/elf.rs` (`EM_X86_64` = 62 validator + W^X/canonical/overlap self-test), `proc/usercopy.rs` (canonical lower-half bounds + SMAP `stac`/`clac` guard + fault landing pad), and `syscall/mod.rs` (`X86_64SyscallFrame` ABI mapping).
+   - `libs/rt/src/sys.rs` audited (`syscall` / `ud2`); ARM64-only tests and `copy_dead_stack` callers gated in `user/tests/src/{child,t_crypto,t_polish,t_review,t_sched,t_ssh,t_stress,t_tls}.rs`.
+   - `cargo check -p vibe-rt --target x86_64-unknown-none` and `cargo check -p tests --target x86_64-unknown-none` added to `.github/workflows/x86_64-ci.yml` and GREEN (artifact `vibeos-x86_64-phase3`).
+4. **Phase 4 — VirtIO-PCI, Full `init`/`sh`, & Graphical Desktop**
+   - Link Ring-3 ELF64 userland binaries (separate `-C code-model=small` target/config & user linker script; wire `init`/`sh` over COM1 serial console).
+   - Wire x86 `#PF` usercopy exception-table fixup, per-CPU TSS/GDT for SMP userspace, and full `syscall::dispatch` handlers.
    - Wire x86 PCI configuration space access (legacy `0xCF8/0xCFC` or ECAM from ACPI `MCFG`).
    - Reuse existing `drivers/virtio/{blk,net,gpu,input,rng}.rs` over `virtio-pci` with MSI/MSI-X -> LAPIC vectors.
-   - Boot full graphical desktop (`compositor`, `terminal`, `files`, `editor`, `calc`, `monitor`, `settings`) under QEMU x86_64 + KVM.
+   - Update cosmetic `"arm64 QEMU virt"` strings (`user/about`, `user/settings`, `user/sh`) and boot full graphical desktop (`compositor`, `terminal`, `files`, `editor`, `calc`, `monitor`, `settings`) under QEMU x86_64 + KVM.
 5. **Phase 5 — Optional Bare-Metal Notes (Celeron 1007U, out of scope for Phase 1–4)**
    - Separate follow-up drivers required for bare-metal on this laptop: Legacy BIOS/GRUB Multiboot2, Intel AHCI (`8086:1e03`), VBE/GOP linear framebuffer (`8086:0156`), USB xHCI/EHCI (`8086:1e31`, `1e2d`, `1e26`), Atheros QCA8172 (`1969:10a0`), Atheros AR9485 Wi-Fi (`168c:0032`), Intel HDA (`8086:1e20`).
 
@@ -122,4 +126,4 @@ To avoid swap thrashing / OOM when compiling on this host:
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
   rustup target add x86_64-unknown-none
   ```
-- **Build/CI status:** Local host has no `rustc`/`cargo`/`qemu-system-x86_64`; Phases 1 and 2 are verified GREEN via GitHub Actions (`.github/workflows/x86_64-ci.yml`) on mirror repo `ryann4444555-commits/vibeOS` (`vibeos-x86_64-phase2` artifact containing `vibe-kernel-x86_64.elf` + `serial-x86_64.log` for local KVM testing). Note: `deepocean0075-star` is shadow-flagged on GitHub, so CI runs on `ryann`.
+- **Build/CI status:** Local host has no `rustc`/`cargo`/`qemu-system-x86_64`; Phases 1, 2, and 3 are verified GREEN via GitHub Actions (`.github/workflows/x86_64-ci.yml`) on mirror repo `ryann4444555-commits/vibeOS` (`vibeos-x86_64-phase3` artifact from run `50898803407` containing `vibe-kernel-x86_64.elf` + `serial-x86_64.log` for local KVM testing). Note: `deepocean0075-star` is shadow-flagged on GitHub, so CI runs on `ryann`.
