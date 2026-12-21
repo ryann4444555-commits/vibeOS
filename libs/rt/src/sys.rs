@@ -7,6 +7,7 @@ use vibe_abi::sys;
 
 use crate::error::{Error, Result};
 
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn raw(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
     let r: i64;
@@ -16,6 +17,24 @@ fn raw(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
         asm!("svc #0",
              inlateout("x0") a0 => r, in("x1") a1, in("x2") a2, in("x3") a3, in("x4") a4,
              in("x5") a5, in("x8") n, options(nostack));
+    }
+    r
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn raw(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    let r: i64;
+    // SAFETY: `syscall` enters the kernel, which validates every argument (bad pointers give
+    // FAULT) and preserves callee-saved registers while clobbering `rcx` (saved RIP) and `r11`
+    // (saved RFLAGS). `rflags` is modified via `SFMASK`, so `preserves_flags` must not be set.
+    unsafe {
+        asm!("syscall",
+             inlateout("rax") n => r,
+             in("rdi") a0, in("rsi") a1, in("rdx") a2,
+             in("r10") a3, in("r8") a4, in("r9") a5,
+             out("rcx") _, out("r11") _,
+             options(nostack));
     }
     r
 }
@@ -691,11 +710,20 @@ pub fn clock_wall() -> Result<u64> {
     ret(raw(sys::CLOCK_WALL, 0, 0, 0, 0, 0, 0))
 }
 
+#[cfg(target_arch = "aarch64")]
 #[cold]
 fn unreachable_exit() -> ! {
     // The kernel never returns from an exit; if it somehow did, stop here.
     // SAFETY: an undefined instruction kills the process.
     unsafe { asm!("udf #0", options(noreturn)) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+fn unreachable_exit() -> ! {
+    // The kernel never returns from an exit; if it somehow did, stop here.
+    // SAFETY: `ud2` raises `#UD` and kills the process.
+    unsafe { asm!("ud2", options(noreturn)) }
 }
 
 pub fn random(buf: &mut [u8]) -> Result<u64> {

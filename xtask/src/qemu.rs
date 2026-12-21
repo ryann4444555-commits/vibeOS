@@ -29,6 +29,11 @@ impl Accel {
         {
             return Accel::Kvm;
         }
+        if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && std::path::Path::new("/dev/kvm").exists()
+        {
+            return Accel::Kvm;
+        }
         Accel::Tcg
     }
 }

@@ -50,13 +50,17 @@ The existing `aarch64` layout in `kernel/src/mm/layout.rs` already uses canonica
 ## 3. Boot Protocol Choice
 
 For **Phase 1 (QEMU + KVM)**:
-- **PVH (`-kernel` ELF directly)** or **Multiboot2** via QEMU `-kernel` (PVH skips real mode and enters 32-bit protected mode cleanly with `x86_64` transition in ~80 lines of asm; Multiboot2 works both in QEMU and under GRUB on Legacy BIOS bare-metal later).
-- Recommended: **PVH or Multiboot2 ELF** (with optional Multiboot2 header so the same kernel binary stays GRUB-bootable on the Celeron 1007U later if desired).
-- Trampoline flow:
-  1. Verify CPUID long mode + SSE/NX/MSR support.
-  2. Populate static `.boot_pt` 4-level page tables (identity map low memory + higher-half direct map + kernel image at `0xFFFF_FFFF_8000_0000`).
-  3. Enable PAE (`CR4.PAE`), EFER (`LME | NXE`), paging (`CR0.PG | WP`), load 64-bit GDT, far jump to `kmain_x86_64`.
-  4. Initialize COM1 (`0x3F8`) immediately so every early fault/log prints to `-serial stdio`.
+- **Phase 1 boot protocol (implemented):** **Xen PVH (`XEN_ELFNOTE_PHYS32_ENTRY = 18` in `PT_NOTE`, ELF64)**.
+  - Chosen because `qemu-system-x86_64 -machine q35 -cpu qemu64 -kernel <elf>` natively boots ELF64 PVH kernels directly without GRUB or a disk image (QEMU `-kernel` does **not** directly boot Multiboot2 ELF64 images).
+  - PVH enters flat 32-bit protected mode (`CR0.PE = 1`, `CR0.PG = 0`, flat 4 GiB segments, `%ebx` = physical address of `hvm_start_info`) at `_start32` (`0x0020_0000`).
+  - Low-physical `.boot` sections (`boot_rx`, `boot_ro`, `boot_rw`) sit at `0x0020_0000` (VMA = LMA); higher-half kernel sections (`text`, `rodata`, `data`) sit at `0xFFFF_FFFF_8000_0000` (LMA `0x0040_0000`), all 4 KiB page-aligned with explicit W^X `PHDRS`.
+- **Future bare-metal option (Phase 5):** Optional Multiboot2 header can be added later if GRUB Legacy BIOS boot on the Celeron 1007U is desired.
+- Trampoline flow (`kernel/src/arch/x86_64/boot.rs`):
+  1. Save `%ebx` (`hvm_start_info` physical address) and verify CPUID extended leaf `0x8000_0001` long mode (`EDX[29]`) + NX (`EDX[20]`).
+  2. Zero and populate 7 static `.boot_pt` 4-level page-table pages (1 GiB identity map RW, 1 GiB direct map at `0xFFFF_8880_0000_0000` RW+NX, 64 MiB kernel map at `0xFFFF_FFFF_8000_0000` -> `0x0040_0000`; Phase 2 replaces this with strict 4 KiB W^X tables).
+  3. Enable PAE (`CR4.PAE`), load `CR3`, set `EFER.LME | EFER.NXE`, enable paging and write-protect (`CR0.PG | CR0.WP`), load 64-bit boot GDT, and far-jump to `.code64` -> higher-half `primary_high`.
+  4. Zero `.bss`, switch `%rsp` to 64 KiB `BOOT_STACK`, and call `kmain_x86_64(boot_info_phys)`.
+  5. `early_init()` initializes COM1 (`0x3F8`, 115200 8N1), permanent 64-bit GDT/TSS (IST1 `#DF`), and IDT (vectors `0..=31`), then `kmain_x86_64` prints the boot banner, CPUID info, and readiness status before entering an idle `hlt` loop.
 
 ---
 
@@ -80,11 +84,11 @@ Syscall numbers and errno conventions in `libs/abi` remain identical (`x8` -> `r
 
 Each phase must build and pass in `qemu-system-x86_64 -accel kvm -cpu host -display none -serial stdio`:
 
-1. **Phase 1 — Boot & Serial Hello (`kmain`)**
-   - Add `x86_64-unknown-none` target + `kernel/linker-x86_64.ld` + `kernel/build.rs` arch selection.
-   - Gate `kernel/src/arch/mod.rs` with `#[cfg(target_arch = "aarch64")]` / `#[cfg(target_arch = "x86_64")]`.
-   - Implement `arch/x86_64/{boot,cpu,gdt,idt,uart16550}.rs` to reach Rust `kmain` and print CPU info + memory map over COM1.
-   - Add `--arch x86_64` and Linux x86_64 `Accel::Kvm` in `xtask/src/qemu.rs`.
+1. **Phase 1 — Boot & Serial Hello (`kmain`)** *(implemented on `x86_64-port`, verifying in GitHub Actions CI)*
+   - Added `x86_64-unknown-none` target (`rust-toolchain.toml`, `.cargo/config.toml` with `-C relocation-model=static` and 4 KiB page flags), `kernel/linker-x86_64.ld`, and `kernel/build.rs` arch selection (Xen PVH ELF64 direct boot).
+   - Gated `kernel/src/arch/mod.rs`, `kernel/src/mm/layout.rs` (canonical 48-bit layout), `kernel/src/main.rs` (`kmain_x86_64`), and `kernel/src/panic.rs` with `#[cfg(target_arch = "...")]` while preserving `aarch64` 100%.
+   - Implemented `kernel/src/arch/x86_64/{mod,boot,cpu,gdt,idt,uart16550}.rs` reaching Rust `kmain_x86_64` and printing CPUID info, PVH `hvm_start_info` physical address, layout constants, and GDT/TSS/IDT readiness over COM1 (`0x3F8`).
+   - Added Linux `x86_64` `Accel::Kvm` detection in `xtask/src/qemu.rs`, `x86_64` `syscall`/`ud2` in `libs/rt/src/sys.rs`, and `.github/workflows/x86_64-ci.yml` (`aarch64` check + `x86_64` build + headless QEMU smoke test + artifact upload).
 2. **Phase 2 — Memory, Interrupts, Timer, SMP**
    - 4-level paging (`arch/x86_64/mmu.rs`) implementing the same W^X + `direct_map` contract as `aarch64::mmu`.
    - Minimal ACPI RSDP/MADT parser for CPU APIC IDs, LAPIC base, and IOAPIC base (replaces DTB for IRQ/SMP discovery).
@@ -118,4 +122,4 @@ To avoid swap thrashing / OOM when compiling on this host:
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
   rustup target add x86_64-unknown-none
   ```
-- **Next blocker before writing `unsafe` kernel code:** `rustc`, `cargo`, `rustup`, and `qemu-system-x86_64` are not yet installed on this host. Once installed, Phase 1 can be written, compiled, and verified directly on `/dev/kvm`.
+- **Build/CI status:** Local host has no `rustc`/`cargo`/`qemu-system-x86_64`; Phase 1 is verified via GitHub Actions (`.github/workflows/x86_64-ci.yml`), which builds `vibe-kernel` for `x86_64-unknown-none`, checks `aarch64-unknown-none-softfloat` for zero regression, runs the headless QEMU smoke test, and uploads `vibeos-x86_64-phase1` (`vibe-kernel-x86_64.elf` + `serial-x86_64.log`) for local KVM testing.

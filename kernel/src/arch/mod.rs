@@ -1,4 +1,9 @@
-//! Architecture support. vibeOS only targets aarch64; the indirection keeps arch code in one place.
+//! Architecture support; the indirection keeps arch-specific code in one place.
 
+#[cfg(target_arch = "aarch64")]
 pub mod aarch64;
+#[cfg(target_arch = "aarch64")]
 pub use aarch64::*;
+
+#[cfg(target_arch = "x86_64")]
+pub mod x86_64;

@@ -5,3 +5,16 @@ xtask = "run --quiet --package xtask --"
 # the file, so the kernel maps text/rodata zero-copy from the system image with W^X.
 [target.aarch64-unknown-none]
 rustflags = ["-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=-zseparate-loadable-segments", "-C", "force-unwind-tables=no"]
+
+# x86_64 bare-metal target (kernel & future userspace): 4 KiB page-aligned loadable segments
+# for W^X mapping. x86_64-unknown-none already defaults to code-model=kernel, disable-redzone,
+# and soft-float (no MMX/SSE/AVX). relocation-model=static ensures ET_EXEC with no PIE dynamic
+# relocations for QEMU -kernel (PVH) boot.
+[target.x86_64-unknown-none]
+rustflags = [
+    "-C", "relocation-model=static",
+    "-C", "link-arg=-zmax-page-size=4096",
+    "-C", "link-arg=-zcommon-page-size=4096",
+    "-C", "link-arg=-zseparate-loadable-segments",
+    "-C", "force-unwind-tables=no",
+]

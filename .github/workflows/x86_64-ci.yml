@@ -1,0 +1,91 @@
+name: x86_64 CI
+
+on:
+  push:
+    branches:
+      - x86_64-port
+  pull_request:
+    branches:
+      - x86_64-port
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-smoke-test:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain matching rust-toolchain.toml
+        run: |
+          rustc --version
+          cargo --version
+          rustup target list --installed
+
+      - name: Install QEMU (x86_64)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86
+          qemu-system-x86_64 --version
+
+      - name: Check aarch64 kernel (no regression)
+        run: cargo check -p vibe-kernel --target aarch64-unknown-none-softfloat
+
+      - name: Build x86_64 kernel
+        run: cargo build -p vibe-kernel --target x86_64-unknown-none
+
+      - name: Inspect x86_64 kernel ELF
+        run: |
+          KERNEL_ELF="target/x86_64-unknown-none/debug/vibe-kernel"
+          ls -lh "$KERNEL_ELF"
+          if command -v readelf >/dev/null 2>&1; then
+            readelf -h -l -n "$KERNEL_ELF"
+          fi
+
+      - name: Run headless QEMU x86_64 smoke test
+        run: |
+          mkdir -p ci-artifacts
+          KERNEL_ELF="target/x86_64-unknown-none/debug/vibe-kernel"
+          SERIAL_LOG="ci-artifacts/serial-x86_64.log"
+          cp "$KERNEL_ELF" ci-artifacts/vibe-kernel-x86_64.elf
+
+          set +e
+          timeout 20 qemu-system-x86_64 \
+            -machine q35 \
+            -cpu qemu64 \
+            -m 128M \
+            -smp 1 \
+            -nodefaults \
+            -no-reboot \
+            -display none \
+            -serial stdio \
+            -kernel "$KERNEL_ELF" \
+            >"$SERIAL_LOG" 2>&1
+          QEMU_RC=$?
+          set -e
+
+          echo "QEMU exit code: $QEMU_RC"
+          echo "=== COM1 Serial Log ==="
+          cat "$SERIAL_LOG"
+          echo "======================="
+
+          if [ "$QEMU_RC" -ne 0 ] && [ "$QEMU_RC" -ne 124 ]; then
+            echo "ERROR: QEMU exited unexpectedly with status $QEMU_RC"
+            exit 1
+          fi
+
+          grep -q "vibeOS x86_64: kmain reached" "$SERIAL_LOG"
+
+      - name: Upload x86_64 kernel ELF and serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vibeos-x86_64-phase1
+          path: ci-artifacts/
+          if-no-files-found: warn
