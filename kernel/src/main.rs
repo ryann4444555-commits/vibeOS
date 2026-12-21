@@ -150,11 +150,11 @@ fn read_cpu_brand(buf: &mut [u8; 48]) -> Option<&str> {
     core::str::from_utf8(&buf[..end]).ok().map(str::trim)
 }
 
-/// Rust entry point on the boot CPU for `x86_64` (Phase 1: long mode active in higher half).
+/// Rust entry point on the boot CPU for `x86_64` (Phase 2 bring-up and self-tests).
 #[cfg(target_arch = "x86_64")]
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain_x86_64(boot_info_phys: u64) -> ! {
-    use arch::x86_64::{cpu, uart16550};
+    use arch::x86_64::{acpi, apic, context, cpu, fpu, mmu, pvh, smp, timer, uart16550};
     use mm::layout::{DIRECT_MAP_BASE, KERNEL_VBASE, USER_END};
 
     arch::x86_64::early_init();
@@ -201,6 +201,98 @@ pub extern "C" fn kmain_x86_64(boot_info_phys: u64) -> ! {
         "x86_64: layout user_end={USER_END:#x} direct_map={DIRECT_MAP_BASE:#x} kernel_vbase={KERNEL_VBASE:#x}\n"
     ));
     uart16550::write_str("x86_64: GDT/TSS and IDT ready (vectors 0..=31, IST1 #DF)\n");
+
+    let fail = |stage: &str, err: &str| -> ! {
+        uart16550::write_fmt(format_args!("x86_64: FAILED at {stage}: {err}\n"));
+        cpu::hlt_forever()
+    };
+
+    // 1. Parse PVH boot info and memory map.
+    let boot_info = match pvh::parse(boot_info_phys) {
+        Ok(info) => info,
+        Err(e) => fail("pvh::parse", e),
+    };
+    uart16550::write_fmt(format_args!(
+        "x86_64: pvh v={} ram_regions={} total_ram={} MiB rsdp={:#x}\n",
+        boot_info.version,
+        boot_info.ram_region_count,
+        boot_info.total_ram_bytes / (1024 * 1024),
+        boot_info.rsdp_paddr
+    ));
+    for r in boot_info.ram() {
+        uart16550::write_fmt(format_args!(
+            "x86_64:   ram {:#x}..{:#x} ({} KiB)\n",
+            r.start,
+            r.start.saturating_add(r.len),
+            r.len / 1024
+        ));
+    }
+
+    // 2. Replace boot huge-page tables with strict 4 KiB W^X kernel page tables.
+    let kernel_pages = match mmu::init(&boot_info) {
+        Ok(pages) => pages,
+        Err(e) => fail("mmu::init", e),
+    };
+    uart16550::write_fmt(format_args!(
+        "x86_64: mmu 4K W^X active (kernel_pages={kernel_pages} cr3={:#x})\n",
+        mmu::kernel_cr3()
+    ));
+
+    // 3. Parse ACPI MADT for LAPIC/IOAPIC/CPU discovery.
+    let madt = match acpi::parse(boot_info.rsdp_paddr) {
+        Ok(info) => info,
+        Err(e) => fail("acpi::parse", e),
+    };
+    uart16550::write_fmt(format_args!(
+        "x86_64: acpi madt lapic={:#x} ioapic={:#x} (present={}) cpus={} ids={:?}\n",
+        madt.lapic_base,
+        madt.ioapic_base,
+        madt.has_ioapic,
+        madt.cpu_count,
+        &madt.apic_ids[..madt.cpu_count]
+    ));
+
+    // 4. Mask legacy 8259 PIC and initialize BSP LAPIC/IOAPIC.
+    let bsp_apic_id = match apic::init_bsp(&madt) {
+        Ok(id) => id,
+        Err(e) => fail("apic::init_bsp", e),
+    };
+    uart16550::write_fmt(format_args!("x86_64: apic ready (bsp_apic_id={bsp_apic_id})\n"));
+
+    // 5. Enable x87/SSE/FXSR control bits.
+    let fpu_info = fpu::init();
+    uart16550::write_fmt(format_args!(
+        "x86_64: fpu ready (fxsr={} sse={} xsave={})\n",
+        fpu_info.has_fxsr, fpu_info.has_sse, fpu_info.has_xsave
+    ));
+
+    // 6. Calibrate LAPIC timer via PIT ch2 and verify a tickless one-shot IRQ.
+    let ticks_per_ms = match timer::calibrate() {
+        Ok(t) => t,
+        Err(e) => fail("timer::calibrate", e),
+    };
+    let elapsed_irqs = match timer::wait_oneshot_test(20) {
+        Ok(n) => n,
+        Err(e) => fail("timer::wait_oneshot_test", e),
+    };
+    uart16550::write_fmt(format_args!(
+        "x86_64: timer oneshot fired (ticks_per_ms={ticks_per_ms} irqs={elapsed_irqs})\n"
+    ));
+
+    // 7. Verify cooperative callee-saved context switch round-trip.
+    if let Err(e) = context::self_test() {
+        fail("context::self_test", e);
+    }
+    uart16550::write_str("x86_64: context switch ok\n");
+
+    // 8. Bring up Application Processors via INIT-SIPI-SIPI.
+    let online = smp::bring_up(&madt, bsp_apic_id);
+    uart16550::write_fmt(format_args!(
+        "x86_64: smp online cpus={online}/{}\n",
+        madt.cpu_count
+    ));
+
+    uart16550::write_str("vibeOS x86_64: phase2 ok\n");
     uart16550::write_str("x86_64: entering idle hlt loop\n");
 
     loop {

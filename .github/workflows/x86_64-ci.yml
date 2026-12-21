@@ -56,11 +56,11 @@ jobs:
           cp "$KERNEL_ELF" ci-artifacts/vibe-kernel-x86_64.elf
 
           set +e
-          timeout 20 qemu-system-x86_64 \
+          timeout 25 qemu-system-x86_64 \
             -machine q35 \
             -cpu qemu64 \
             -m 128M \
-            -smp 1 \
+            -smp 2 \
             -nodefaults \
             -no-reboot \
             -display none \
@@ -80,12 +80,28 @@ jobs:
             exit 1
           fi
 
-          grep -q "vibeOS x86_64: kmain reached" "$SERIAL_LOG"
+          MISSING=0
+          for marker in \
+            "vibeOS x86_64: kmain reached" \
+            "x86_64: mmu 4K W^X active" \
+            "x86_64: timer oneshot fired" \
+            "x86_64: context switch ok" \
+            "x86_64: smp online cpus=2/2" \
+            "vibeOS x86_64: phase2 ok"
+          do
+            if ! grep -Fq "$marker" "$SERIAL_LOG"; then
+              echo "ERROR: Missing expected COM1 marker: $marker"
+              MISSING=1
+            fi
+          done
+          if [ "$MISSING" -ne 0 ]; then
+            exit 1
+          fi
 
       - name: Upload x86_64 kernel ELF and serial log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: vibeos-x86_64-phase1
+          name: vibeos-x86_64-phase2
           path: ci-artifacts/
           if-no-files-found: warn

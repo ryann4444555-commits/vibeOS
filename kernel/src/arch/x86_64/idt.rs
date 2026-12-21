@@ -8,7 +8,7 @@
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::cpu;
 use super::gdt::{self, DescriptorTablePointer};
@@ -17,6 +17,10 @@ use super::uart16550;
 const IDT_ENTRIES: usize = 256;
 const EXCEPTION_STUB_COUNT: usize = 32;
 const GATE_INTERRUPT: u8 = 0x8E; // Present=1, DPL=0, 64-bit interrupt gate.
+
+const IRQ_VEC_TIMER: u8 = 0x40;
+const IRQ_VEC_RESCHED: u8 = 0x41;
+const IRQ_VEC_SPURIOUS: u8 = 0xFF;
 
 /// Saved CPU register state passed to exception handlers. Layout matches `isr_common` below.
 #[repr(C)]
@@ -95,17 +99,25 @@ unsafe impl Sync for AlignedIdt {}
 
 static IDT: AlignedIdt = AlignedIdt(UnsafeCell::new([IdtEntry::missing(); IDT_ENTRIES]));
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
+static IRQ_HANDLER_TIMER: AtomicUsize = AtomicUsize::new(0);
+static IRQ_HANDLER_RESCHED: AtomicUsize = AtomicUsize::new(0);
+static IRQ_HANDLER_SPURIOUS: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "C" {
     static isr_stub_table: [u64; EXCEPTION_STUB_COUNT];
+    static irq_stub_timer: u8;
+    static irq_stub_resched: u8;
+    static irq_stub_spurious: u8;
 }
 
-/// Initializes and loads the IDT with handlers for architectural exceptions 0..=31.
+/// Initializes and loads the IDT with handlers for exceptions 0..=31 and IRQ vectors
+/// `0x40` (timer), `0x41` (resched IPI), and `0xFF` (spurious).
 pub fn init() {
     if INITIALIZED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
+        reload();
         return;
     }
 
@@ -120,9 +132,28 @@ pub fn init() {
         unsafe { (*idt_ptr)[vec].set_handler(stub_addr, ist) };
     }
 
+    // SAFETY: `INITIALIZED` CAS grants exclusive access during early single-CPU boot, and the
+    // IRQ stub symbols refer to valid `.text` interrupt entry stubs.
+    unsafe {
+        (*idt_ptr)[IRQ_VEC_TIMER as usize]
+            .set_handler(core::ptr::addr_of!(irq_stub_timer) as u64, 0);
+        (*idt_ptr)[IRQ_VEC_RESCHED as usize]
+            .set_handler(core::ptr::addr_of!(irq_stub_resched) as u64, 0);
+        (*idt_ptr)[IRQ_VEC_SPURIOUS as usize]
+            .set_handler(core::ptr::addr_of!(irq_stub_spurious) as u64, 0);
+    }
+
+    reload();
+}
+
+/// Reloads the shared IDT register (`lidt`) on the calling CPU (used by APs during SMP bring-up).
+pub fn reload() {
+    if !INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
     let idtr = DescriptorTablePointer {
         limit: (size_of::<[IdtEntry; IDT_ENTRIES]>() - 1) as u16,
-        base: idt_ptr as u64,
+        base: IDT.0.get() as u64,
     };
 
     // SAFETY: `IDT` has static lifetime and all installed entries point to valid `.text` stubs.
@@ -132,6 +163,32 @@ pub fn init() {
             in(reg) &idtr,
             options(readonly, nostack, preserves_flags),
         );
+    }
+}
+
+/// Registers a callback for supported IRQ vectors (`0x40`, `0x41`, `0xFF`).
+pub fn register_irq_handler(vector: u8, handler: fn()) {
+    let addr = handler as *const () as usize;
+    match vector {
+        IRQ_VEC_TIMER => IRQ_HANDLER_TIMER.store(addr, Ordering::Release),
+        IRQ_VEC_RESCHED => IRQ_HANDLER_RESCHED.store(addr, Ordering::Release),
+        IRQ_VEC_SPURIOUS => IRQ_HANDLER_SPURIOUS.store(addr, Ordering::Release),
+        _ => {}
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn x86_64_irq_handler(vector: u64) {
+    let addr = match vector as u8 {
+        IRQ_VEC_TIMER => IRQ_HANDLER_TIMER.load(Ordering::Acquire),
+        IRQ_VEC_RESCHED => IRQ_HANDLER_RESCHED.load(Ordering::Acquire),
+        IRQ_VEC_SPURIOUS => IRQ_HANDLER_SPURIOUS.load(Ordering::Acquire),
+        _ => 0,
+    };
+    if addr != 0 {
+        // SAFETY: `register_irq_handler` only stores valid `fn()` pointers.
+        let handler: fn() = unsafe { core::mem::transmute::<usize, fn()>(addr) };
+        handler();
     }
 }
 
@@ -315,7 +372,53 @@ isr_stub_table:
     .quad isr_stub_29
     .quad isr_stub_30
     .quad isr_stub_31
+
+.section .text, "ax", @progbits
+.code64
+
+// Common IRQ entry for vectors without hardware error codes.
+// Saves caller-saved GPRs + callee-saved rbx (used to preserve original rsp across SysV
+// 16-byte stack alignment), invokes `x86_64_irq_handler(vector)`, restores state, and `iretq`s.
+irq_common:
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %rbx
+
+    movq 80(%rsp), %rdi
+    movq %rsp, %rbx
+    andq $-16, %rsp
+    cld
+    call {irq_handler}
+    movq %rbx, %rsp
+
+    popq %rbx
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rax
+    addq $8, %rsp
+    iretq
+
+.global irq_stub_timer
+irq_stub_timer:    pushq $0x40; jmp irq_common
+.global irq_stub_resched
+irq_stub_resched:  pushq $0x41; jmp irq_common
+.global irq_stub_spurious
+irq_stub_spurious: pushq $0xFF; jmp irq_common
 "#,
     handler = sym x86_64_exception_handler,
+    irq_handler = sym x86_64_irq_handler,
     options(att_syntax),
 );

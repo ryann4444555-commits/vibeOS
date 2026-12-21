@@ -139,6 +139,151 @@ pub fn read_cr2() -> u64 {
     value
 }
 
+/// Reads `CR0`.
+#[inline(always)]
+pub fn read_cr0() -> u64 {
+    let value: u64;
+    // SAFETY: kernel runs in ring 0; reading CR0 has no side effects.
+    unsafe { asm!("mov {0}, cr0", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
+}
+
+/// Writes `CR0`.
+///
+/// # Safety
+/// Caller must ensure the resulting control bits keep paging, protection, and execution mode valid.
+#[inline(always)]
+pub unsafe fn write_cr0(value: u64) {
+    // SAFETY: caller guarantees `value` is a valid CR0 configuration for ring 0.
+    unsafe { asm!("mov cr0, {0}", in(reg) value, options(nostack, preserves_flags)) };
+}
+
+/// Reads `CR3` (physical address of the active PML4, plus PCID flags if enabled).
+#[inline(always)]
+pub fn read_cr3() -> u64 {
+    let value: u64;
+    // SAFETY: kernel runs in ring 0; reading CR3 has no side effects.
+    unsafe { asm!("mov {0}, cr3", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
+}
+
+/// Writes `CR3` (switches the active page-table root and flushes non-global TLB entries).
+///
+/// # Safety
+/// `value` must hold the 4 KiB-aligned physical address of a valid PML4 mapping the executing
+/// kernel code, stack, and active descriptor tables.
+#[inline(always)]
+pub unsafe fn write_cr3(value: u64) {
+    // SAFETY: caller guarantees `value` points to a valid active kernel PML4.
+    unsafe { asm!("mov cr3, {0}", in(reg) value, options(nostack, preserves_flags)) };
+}
+
+/// Reads `CR4`.
+#[inline(always)]
+pub fn read_cr4() -> u64 {
+    let value: u64;
+    // SAFETY: kernel runs in ring 0; reading CR4 has no side effects.
+    unsafe { asm!("mov {0}, cr4", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
+}
+
+/// Writes `CR4`.
+///
+/// # Safety
+/// Caller must ensure requested features are supported by the CPU and valid in long mode.
+#[inline(always)]
+pub unsafe fn write_cr4(value: u64) {
+    // SAFETY: caller guarantees `value` is a valid CR4 configuration for ring 0.
+    unsafe { asm!("mov cr4, {0}", in(reg) value, options(nostack, preserves_flags)) };
+}
+
+/// Invalidates the TLB entry for virtual address `addr` (`invlpg`).
+#[inline(always)]
+pub fn invlpg(addr: u64) {
+    // SAFETY: INVLPG is valid in ring 0 and only invalidates cached address translations.
+    unsafe { asm!("invlpg [{0}]", in(reg) addr, options(nostack, preserves_flags)) };
+}
+
+/// Reads the Time-Stamp Counter (`rdtsc`).
+#[inline(always)]
+pub fn rdtsc() -> u64 {
+    let low: u32;
+    let high: u32;
+    // SAFETY: RDTSC is allowed in ring 0 and has no memory side effects.
+    unsafe {
+        asm!(
+            "rdtsc",
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    ((high as u64) << 32) | (low as u64)
+}
+
+/// Load memory fence (`lfence`).
+#[inline(always)]
+pub fn lfence() {
+    // SAFETY: LFENCE is always supported on x86_64 and only orders instructions/loads.
+    unsafe { asm!("lfence", options(nostack, preserves_flags)) };
+}
+
+/// Store memory fence (`sfence`).
+#[inline(always)]
+pub fn sfence() {
+    // SAFETY: SFENCE is always supported on x86_64 and only orders stores.
+    unsafe { asm!("sfence", options(nostack, preserves_flags)) };
+}
+
+/// Full memory fence (`mfence`).
+#[inline(always)]
+pub fn mfence() {
+    // SAFETY: MFENCE is always supported on x86_64 and only orders memory accesses.
+    unsafe { asm!("mfence", options(nostack, preserves_flags)) };
+}
+
+/// Reads extended control register `xcr` (`xgetbv`).
+///
+/// # Safety
+/// Caller must ensure `CR4.OSXSAVE == 1` and `xcr` is a supported extended control register.
+#[inline(always)]
+pub unsafe fn xgetbv(xcr: u32) -> u64 {
+    let low: u32;
+    let high: u32;
+    // SAFETY: caller guarantees OSXSAVE is enabled and `xcr` is valid.
+    unsafe {
+        asm!(
+            "xgetbv",
+            in("ecx") xcr,
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    ((high as u64) << 32) | (low as u64)
+}
+
+/// Writes extended control register `xcr` (`xsetbv`).
+///
+/// # Safety
+/// Caller must ensure `CR4.OSXSAVE == 1`, `xcr` is valid, and `value` enables only CPU-supported
+/// state components.
+#[inline(always)]
+pub unsafe fn xsetbv(xcr: u32, value: u64) {
+    let low = value as u32;
+    let high = (value >> 32) as u32;
+    // SAFETY: caller guarantees OSXSAVE is enabled and `xcr`/`value` are valid.
+    unsafe {
+        asm!(
+            "xsetbv",
+            in("ecx") xcr,
+            in("eax") low,
+            in("edx") high,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
 /// Reads a model-specific register (`rdmsr`).
 ///
 /// # Safety

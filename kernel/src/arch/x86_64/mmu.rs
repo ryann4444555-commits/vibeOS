@@ -1,0 +1,506 @@
+//! 4-level x86_64 paging (`PML4 -> PDPT -> PD -> PT`), strict 4 KiB W^X kernel mappings,
+//! lock-protected early physical frame allocator, and uncacheable MMIO mapping (`IOREMAP_BASE`).
+//!
+//! Layout installed by [`init`]:
+//! - Higher-half kernel (`0xFFFF_FFFF_8000_0000+`, 4 KiB strict W^X pages):
+//!   - `[__text_start, __text_end)` -> `PRESENT` (R+X)
+//!   - `[__rodata_start, __rodata_end)` -> `PRESENT | NX` (R+NX)
+//!   - `[__data_start, __kernel_end)` -> `PRESENT | WRITABLE | NX` (RW+NX)
+//! - Direct map (`DIRECT_MAP_BASE = 0xFFFF_8880_0000_0000`, 2 MiB huge pages, RW+NX):
+//!   - Covers `0 .. max(max_ram_end, rsdp_end, 1 GiB)` capped at `4 GiB`.
+//! - Low identity map for SMP AP bring-up (4 KiB strict W^X pages):
+//!   - `0x8000..0x9000` -> `PRESENT` (R+X trampoline code; BSP writes via direct map)
+//!   - `0x9000..0xA000` -> `PRESENT | WRITABLE | NX` (RW+NX mailbox/parameters)
+//! - `IOREMAP_BASE` (`0xFFFF_C900_0000_0000`) bump-mapped on demand via [`map_mmio_uc`].
+
+use core::cell::UnsafeCell;
+use core::ops::{Deref, DerefMut};
+use core::ptr::addr_of;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use crate::mm::layout::{DIRECT_MAP_BASE, IOREMAP_BASE, IOREMAP_SIZE};
+
+use super::cpu;
+use super::pvh::{BootInfo, MAX_RAM_REGIONS, RamRegion};
+
+/// Standard x86_64 4 KiB page size.
+pub const PAGE_SIZE: u64 = 4096;
+/// Standard x86_64 2 MiB huge page size.
+const HUGE_PAGE_2M: u64 = 2 * 1024 * 1024;
+/// Physical load base of the higher-half kernel (must match `KERNEL_PHYS_BASE` in `linker-x86_64.ld`).
+pub const KERNEL_PHYS_BASE: u64 = 0x0040_0000;
+
+pub const PTE_PRESENT: u64 = 1 << 0;
+pub const PTE_WRITABLE: u64 = 1 << 1;
+pub const PTE_USER: u64 = 1 << 2;
+pub const PTE_PWT: u64 = 1 << 3;
+pub const PTE_PCD: u64 = 1 << 4;
+pub const PTE_PS: u64 = 1 << 7;
+pub const PTE_GLOBAL: u64 = 1 << 8;
+pub const PTE_NX: u64 = 1 << 63;
+
+const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+/// Physical page holding the SMP AP real-mode -> long-mode trampoline (SIPI vector `0x08`).
+pub const AP_TRAMPOLINE_PHYS: u64 = 0x8000;
+/// Physical page holding the SMP AP mailbox / parameter block.
+pub const AP_MAILBOX_PHYS: u64 = 0x9000;
+
+/// Early boot direct map spans 0..1 GiB; allocations made before `CR3` switch stay below this.
+const BOOT_DIRECT_MAP_LIMIT: u64 = 0x4000_0000;
+/// Cap on the direct map built in Phase 2 (4 GiB).
+const MAX_DIRECT_MAP_BYTES: u64 = 0x1_0000_0000;
+
+unsafe extern "C" {
+    static __kernel_start: u8;
+    static __text_start: u8;
+    static __text_end: u8;
+    static __rodata_start: u8;
+    static __rodata_end: u8;
+    static __data_start: u8;
+    static __kernel_end: u8;
+}
+
+/// Self-contained IRQ-safe spinlock (no `static mut`).
+struct IrqSpinLock<T> {
+    locked: AtomicBool,
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: exclusive access to `data` is enforced by the atomic acquire/release lock with local
+// interrupts masked, so sharing `&IrqSpinLock<T>` across CPUs is sound when `T: Send`.
+unsafe impl<T: Send> Sync for IrqSpinLock<T> {}
+
+struct IrqSpinLockGuard<'a, T> {
+    lock: &'a IrqSpinLock<T>,
+    flags: u64,
+}
+
+impl<T> IrqSpinLock<T> {
+    const fn new(value: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            data: UnsafeCell::new(value),
+        }
+    }
+
+    fn lock(&self) -> IrqSpinLockGuard<'_, T> {
+        let flags = cpu::irq_save();
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            cpu::pause();
+        }
+        IrqSpinLockGuard { lock: self, flags }
+    }
+}
+
+impl<T> Deref for IrqSpinLockGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: the guard holds `locked == true`, granting exclusive access.
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> DerefMut for IrqSpinLockGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: the guard holds `locked == true`, granting exclusive access.
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for IrqSpinLockGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+        cpu::irq_restore(self.flags);
+    }
+}
+
+struct FrameAllocator {
+    regions: [RamRegion; MAX_RAM_REGIONS],
+    count: usize,
+    cursor_idx: usize,
+    cursor_phys: u64,
+    alloc_limit: u64,
+    free_frames: usize,
+}
+
+impl FrameAllocator {
+    const fn empty() -> Self {
+        Self {
+            regions: [RamRegion { start: 0, len: 0 }; MAX_RAM_REGIONS],
+            count: 0,
+            cursor_idx: 0,
+            cursor_phys: 0,
+            alloc_limit: BOOT_DIRECT_MAP_LIMIT,
+            free_frames: 0,
+        }
+    }
+
+    fn seed(&mut self, boot_info: &BootInfo, reserved_below: u64) {
+        let reserved = align_up(reserved_below, PAGE_SIZE);
+        let mut count = 0usize;
+        let mut free_frames = 0usize;
+
+        for region in boot_info.ram() {
+            let start = align_up(region.start, PAGE_SIZE);
+            let end = align_down(region.start.saturating_add(region.len), PAGE_SIZE)
+                .min(MAX_DIRECT_MAP_BYTES);
+            let clipped_start = start.max(reserved);
+            if clipped_start < end && count < MAX_RAM_REGIONS {
+                let len = end - clipped_start;
+                self.regions[count] = RamRegion {
+                    start: clipped_start,
+                    len,
+                };
+                free_frames = free_frames.saturating_add((len / PAGE_SIZE) as usize);
+                count += 1;
+            }
+        }
+
+        self.count = count;
+        self.cursor_idx = 0;
+        self.cursor_phys = if count > 0 { self.regions[0].start } else { 0 };
+        self.alloc_limit = BOOT_DIRECT_MAP_LIMIT;
+        self.free_frames = free_frames;
+    }
+
+    fn alloc_frame(&mut self) -> Option<u64> {
+        while self.cursor_idx < self.count {
+            let r = self.regions[self.cursor_idx];
+            let end = r.start.saturating_add(r.len).min(self.alloc_limit);
+            let next = align_up(self.cursor_phys.max(r.start), PAGE_SIZE);
+            if next.saturating_add(PAGE_SIZE) <= end {
+                self.cursor_phys = next + PAGE_SIZE;
+                self.free_frames = self.free_frames.saturating_sub(1);
+                return Some(next);
+            }
+            self.cursor_idx += 1;
+            if self.cursor_idx < self.count {
+                self.cursor_phys = self.regions[self.cursor_idx].start;
+            }
+        }
+        None
+    }
+}
+
+static FRAME_ALLOC: IrqSpinLock<FrameAllocator> = IrqSpinLock::new(FrameAllocator::empty());
+static PT_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
+static KERNEL_CR3: AtomicU64 = AtomicU64::new(0);
+static IOREMAP_NEXT: AtomicU64 = AtomicU64::new(IOREMAP_BASE as u64);
+static PT_PAGES_ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_MAP_END: AtomicU64 = AtomicU64::new(BOOT_DIRECT_MAP_LIMIT);
+
+#[inline]
+const fn align_up(val: u64, align: u64) -> u64 {
+    (val + (align - 1)) & !(align - 1)
+}
+
+#[inline]
+const fn align_down(val: u64, align: u64) -> u64 {
+    val & !(align - 1)
+}
+
+#[inline]
+const fn is_canonical(virt: u64) -> bool {
+    let top = virt >> 47;
+    top == 0 || top == 0x1_FFFF
+}
+
+/// Converts a physical address within the direct map to its kernel virtual address.
+#[inline]
+pub fn phys_to_virt(phys: u64) -> u64 {
+    DIRECT_MAP_BASE as u64 + phys
+}
+
+/// Returns the physical address of the active kernel PML4 (used by APs in `smp.rs`).
+#[inline]
+pub fn kernel_cr3() -> u64 {
+    KERNEL_CR3.load(Ordering::Acquire)
+}
+
+/// Allocates one zeroed 4 KiB physical frame from the early frame allocator.
+pub fn alloc_frame() -> Option<u64> {
+    let frame = FRAME_ALLOC.lock().alloc_frame()?;
+    let ptr = phys_to_virt(frame) as *mut u8;
+    // SAFETY: `frame` was just exclusively allocated from usable RAM covered by the direct map.
+    unsafe { core::ptr::write_bytes(ptr, 0, PAGE_SIZE as usize) };
+    Some(frame)
+}
+
+/// Approximate count of remaining unallocated 4 KiB frames.
+pub fn free_frames_approx() -> usize {
+    FRAME_ALLOC.lock().free_frames
+}
+
+/// Invalidates the TLB entry for virtual address `virt`.
+#[inline]
+pub fn invlpg(virt: u64) {
+    cpu::invlpg(virt);
+}
+
+/// Flushes all non-global TLB entries by reloading `CR3`.
+#[inline]
+pub fn flush_tlb_all() {
+    let cr3 = cpu::read_cr3();
+    // SAFETY: reloading the current CR3 preserves the active page tables and flushes TLB entries.
+    unsafe { cpu::write_cr3(cr3) };
+}
+
+fn alloc_pt_frame() -> Result<u64, &'static str> {
+    let frame = alloc_frame().ok_or("out of physical frames for page tables")?;
+    PT_PAGES_ALLOCATED.fetch_add(1, Ordering::Relaxed);
+    Ok(frame)
+}
+
+fn table_mut(phys: u64) -> *mut u64 {
+    phys_to_virt(phys) as *mut u64
+}
+
+fn next_table(parent_phys: u64, index: usize, user: bool) -> Result<u64, &'static str> {
+    let parent = table_mut(parent_phys);
+    // SAFETY: `parent_phys` is a valid, 4 KiB-aligned page-table page mapped via the direct map,
+    // and `index < 512`.
+    let entry = unsafe { parent.add(index).read() };
+    if entry & PTE_PRESENT != 0 {
+        if entry & PTE_PS != 0 {
+            return Err("encountered huge page while walking 4 KiB table");
+        }
+        return Ok(entry & PTE_ADDR_MASK);
+    }
+
+    let child = alloc_pt_frame()?;
+    let mut flags = PTE_PRESENT | PTE_WRITABLE;
+    if user {
+        flags |= PTE_USER;
+    }
+    // SAFETY: `parent_phys` is exclusively owned by the caller during page-table construction.
+    unsafe { parent.add(index).write((child & PTE_ADDR_MASK) | flags) };
+    Ok(child)
+}
+
+/// Maps a single 4 KiB virtual page `virt` -> `phys` with `flags` in `pml4_phys`.
+pub fn map_4k_in(pml4_phys: u64, virt: u64, phys: u64, flags: u64) -> Result<(), &'static str> {
+    if !is_canonical(virt) {
+        return Err("non-canonical virtual address");
+    }
+    if virt & (PAGE_SIZE - 1) != 0 || phys & (PAGE_SIZE - 1) != 0 {
+        return Err("unaligned address passed to map_4k_in");
+    }
+
+    let pml4_idx = ((virt >> 39) & 0x1FF) as usize;
+    let pdpt_idx = ((virt >> 30) & 0x1FF) as usize;
+    let pd_idx = ((virt >> 21) & 0x1FF) as usize;
+    let pt_idx = ((virt >> 12) & 0x1FF) as usize;
+    let user = flags & PTE_USER != 0;
+
+    let pdpt = next_table(pml4_phys, pml4_idx, user)?;
+    let pd = next_table(pdpt, pdpt_idx, user)?;
+    let pt = next_table(pd, pd_idx, user)?;
+
+    let pt_ptr = table_mut(pt);
+    // SAFETY: `pt` is a valid page table allocated for leaf entries, and `pt_idx < 512`.
+    unsafe {
+        pt_ptr
+            .add(pt_idx)
+            .write((phys & PTE_ADDR_MASK) | flags);
+    }
+    Ok(())
+}
+
+fn map_2m_in(pml4_phys: u64, virt: u64, phys: u64, flags: u64) -> Result<(), &'static str> {
+    if !is_canonical(virt) {
+        return Err("non-canonical virtual address");
+    }
+    if virt & (HUGE_PAGE_2M - 1) != 0 || phys & (HUGE_PAGE_2M - 1) != 0 {
+        return Err("unaligned address passed to map_2m_in");
+    }
+
+    let pml4_idx = ((virt >> 39) & 0x1FF) as usize;
+    let pdpt_idx = ((virt >> 30) & 0x1FF) as usize;
+    let pd_idx = ((virt >> 21) & 0x1FF) as usize;
+
+    let pdpt = next_table(pml4_phys, pml4_idx, false)?;
+    let pd = next_table(pdpt, pdpt_idx, false)?;
+
+    let pd_ptr = table_mut(pd);
+    // SAFETY: `pd` is a valid page directory mapped via the direct map, and `pd_idx < 512`.
+    unsafe {
+        pd_ptr
+            .add(pd_idx)
+            .write((phys & PTE_ADDR_MASK) | flags | PTE_PS);
+    }
+    Ok(())
+}
+
+fn map_kernel_range_4k(
+    pml4_phys: u64,
+    v_start: u64,
+    v_end: u64,
+    kernel_vstart: u64,
+    kernel_pstart: u64,
+    flags: u64,
+) -> Result<usize, &'static str> {
+    let start = align_down(v_start, PAGE_SIZE);
+    let end = align_up(v_end, PAGE_SIZE);
+    let mut mapped = 0usize;
+    let mut va = start;
+    while va < end {
+        let pa = kernel_pstart + (va - kernel_vstart);
+        map_4k_in(pml4_phys, va, pa, flags)?;
+        va += PAGE_SIZE;
+        mapped += 1;
+    }
+    Ok(mapped)
+}
+
+/// Toggles executable permission on the low identity-mapped AP trampoline page (`0x8000`).
+pub fn set_trampoline_exec(enabled: bool) -> Result<(), &'static str> {
+    let _guard = PT_LOCK.lock();
+    let cr3 = kernel_cr3();
+    if cr3 == 0 {
+        return Err("kernel CR3 not initialized");
+    }
+    let flags = if enabled {
+        PTE_PRESENT
+    } else {
+        PTE_PRESENT | PTE_NX
+    };
+    map_4k_in(cr3, AP_TRAMPOLINE_PHYS, AP_TRAMPOLINE_PHYS, flags)?;
+    invlpg(AP_TRAMPOLINE_PHYS);
+    Ok(())
+}
+
+/// Maps `size` bytes starting at physical address `phys` into `IOREMAP_BASE` as uncacheable
+/// (`PTE_PRESENT | PTE_WRITABLE | PTE_PWT | PTE_PCD | PTE_NX`), returning the virtual address.
+pub fn map_mmio_uc(phys: u64, size: usize) -> Result<u64, &'static str> {
+    if size == 0 {
+        return Err("MMIO mapping size is zero");
+    }
+    let _guard = PT_LOCK.lock();
+    let cr3 = kernel_cr3();
+    if cr3 == 0 {
+        return Err("kernel CR3 not initialized");
+    }
+
+    let offset = phys & (PAGE_SIZE - 1);
+    let phys_base = align_down(phys, PAGE_SIZE);
+    let total_len = align_up(offset.saturating_add(size as u64), PAGE_SIZE);
+    let ioremap_limit = (IOREMAP_BASE as u64).saturating_add(IOREMAP_SIZE as u64);
+
+    let virt_base = IOREMAP_NEXT.fetch_add(total_len, Ordering::AcqRel);
+    if virt_base.saturating_add(total_len) > ioremap_limit {
+        return Err("IOREMAP window exhausted");
+    }
+
+    let flags = PTE_PRESENT | PTE_WRITABLE | PTE_PWT | PTE_PCD | PTE_NX;
+    let mut off = 0u64;
+    while off < total_len {
+        let va = virt_base + off;
+        let pa = phys_base + off;
+        map_4k_in(cr3, va, pa, flags)?;
+        invlpg(va);
+        off += PAGE_SIZE;
+    }
+
+    Ok(virt_base + offset)
+}
+
+/// Builds strict 4 KiB W^X kernel page tables, switches `CR3`, and returns the number of
+/// page-table pages allocated.
+pub fn init(boot_info: &BootInfo) -> Result<usize, &'static str> {
+    let k_vstart = addr_of!(__kernel_start) as u64;
+    let k_pstart = KERNEL_PHYS_BASE;
+    let k_end = addr_of!(__kernel_end) as u64;
+    let k_phys_end = align_up(k_pstart.saturating_add(k_end - k_vstart), PAGE_SIZE);
+
+    let text_start = addr_of!(__text_start) as u64;
+    let text_end = addr_of!(__text_end) as u64;
+    let rodata_start = addr_of!(__rodata_start) as u64;
+    let rodata_end = addr_of!(__rodata_end) as u64;
+    let data_start = addr_of!(__data_start) as u64;
+
+    if text_start >= text_end || rodata_start >= rodata_end || data_start >= k_end {
+        return Err("invalid kernel section boundaries");
+    }
+
+    // Seed early frame allocator from PVH RAM regions, reserving everything up to `k_phys_end`
+    // (covers IVT/BDA/EBDA, PVH structures, AP trampoline/mailbox, .boot, and the kernel image).
+    FRAME_ALLOC.lock().seed(boot_info, k_phys_end);
+    PT_PAGES_ALLOCATED.store(0, Ordering::Relaxed);
+
+    let pml4_phys = alloc_pt_frame()?;
+
+    // 1. Direct map covering all usable RAM (plus at least 1 GiB for low BIOS/ACPI), capped at
+    //    4 GiB, mapped RW+NX with 2 MiB huge pages.
+    let mut max_end = BOOT_DIRECT_MAP_LIMIT;
+    for r in boot_info.ram() {
+        max_end = max_end.max(r.start.saturating_add(r.len));
+    }
+    if boot_info.rsdp_paddr != 0 {
+        max_end = max_end.max(boot_info.rsdp_paddr.saturating_add(PAGE_SIZE));
+    }
+    let dm_end = align_up(max_end, HUGE_PAGE_2M).min(MAX_DIRECT_MAP_BYTES);
+
+    let mut pa = 0u64;
+    while pa < dm_end {
+        map_2m_in(
+            pml4_phys,
+            phys_to_virt(pa),
+            pa,
+            PTE_PRESENT | PTE_WRITABLE | PTE_NX,
+        )?;
+        pa += HUGE_PAGE_2M;
+    }
+
+    // 2. Higher-half kernel: strict 4 KiB W^X per section.
+    map_kernel_range_4k(pml4_phys, text_start, text_end, k_vstart, k_pstart, PTE_PRESENT)?;
+    map_kernel_range_4k(
+        pml4_phys,
+        rodata_start,
+        rodata_end,
+        k_vstart,
+        k_pstart,
+        PTE_PRESENT | PTE_NX,
+    )?;
+    map_kernel_range_4k(
+        pml4_phys,
+        data_start,
+        k_end,
+        k_vstart,
+        k_pstart,
+        PTE_PRESENT | PTE_WRITABLE | PTE_NX,
+    )?;
+
+    // 3. Low identity map strictly for SMP AP bring-up (leaving page 0 unmapped):
+    //    - 0x8000..0x9000: R+X trampoline code (BSP writes via direct map)
+    //    - 0x9000..0xA000: RW+NX mailbox / boot parameters
+    map_4k_in(pml4_phys, AP_TRAMPOLINE_PHYS, AP_TRAMPOLINE_PHYS, PTE_PRESENT)?;
+    map_4k_in(
+        pml4_phys,
+        AP_MAILBOX_PHYS,
+        AP_MAILBOX_PHYS,
+        PTE_PRESENT | PTE_WRITABLE | PTE_NX,
+    )?;
+
+    // Ensure `CR0.WP` is set so ring-0 cannot accidentally write through R/O kernel pages.
+    let cr0 = cpu::read_cr0() | (1 << 16);
+    // SAFETY: enabling CR0.WP enforces write protection in ring 0 without altering mode.
+    unsafe { cpu::write_cr0(cr0) };
+
+    KERNEL_CR3.store(pml4_phys, Ordering::Release);
+    DIRECT_MAP_END.store(dm_end, Ordering::Release);
+
+    // SAFETY: `pml4_phys` maps the executing kernel (`.text` RX, `.rodata` R+NX, `.data`/`.bss`
+    // RW+NX), the direct map (RW+NX), and the AP trampoline pages (`0x8000` RX, `0x9000` RW+NX).
+    unsafe { cpu::write_cr3(pml4_phys) };
+
+    // After switching CR3, the full direct map up to `dm_end` is active for future allocations.
+    FRAME_ALLOC.lock().alloc_limit = dm_end;
+
+    Ok(PT_PAGES_ALLOCATED.load(Ordering::Relaxed))
+}

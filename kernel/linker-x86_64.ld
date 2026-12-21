@@ -71,6 +71,7 @@ SECTIONS
     __kernel_start = .;
     __kernel_phys_start = KERNEL_PHYS_BASE;
 
+    __text_start = .;
     .text : AT(ADDR(.text) - KERNEL_OFFSET) {
         KEEP(*(.text.high))
         *(.text .text.*)
@@ -78,6 +79,7 @@ SECTIONS
     . = ALIGN(4096);
     __text_end = .;
 
+    __rodata_start = .;
     .rodata : AT(ADDR(.rodata) - KERNEL_OFFSET) {
         *(.rodata .rodata.*)
         . = ALIGN(8);
@@ -88,10 +90,12 @@ SECTIONS
     . = ALIGN(4096);
     __rodata_end = .;
 
+    __data_start = .;
     .data : AT(ADDR(.data) - KERNEL_OFFSET) {
         *(.data .data.*)
         *(.got .got.*)
     } :data
+    __data_end = .;
 
     . = ALIGN(16);
     __bss_start = .;

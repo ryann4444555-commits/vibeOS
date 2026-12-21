@@ -1,9 +1,18 @@
-//! x86_64 support (Phase 1): PVH boot trampoline, COM1 16550 UART, GDT/TSS, IDT, CPU helpers.
+//! x86_64 support: PVH boot info, 4 KiB W^X MMU, ACPI, LAPIC/IOAPIC, timer, GDT/TSS, IDT,
+//! context switch, FPU, SMP, COM1 16550 UART, and CPU helpers.
 
+pub mod acpi;
+pub mod apic;
 pub mod boot;
+pub mod context;
 pub mod cpu;
+pub mod fpu;
 pub mod gdt;
 pub mod idt;
+pub mod mmu;
+pub mod pvh;
+pub mod smp;
+pub mod timer;
 pub mod uart16550;
 
 #[allow(unused_imports)]
