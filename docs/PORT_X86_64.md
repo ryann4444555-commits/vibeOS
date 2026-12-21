@@ -84,16 +84,16 @@ Syscall numbers and errno conventions in `libs/abi` remain identical (`x8` -> `r
 
 Each phase must build and pass in `qemu-system-x86_64 -accel kvm -cpu host -display none -serial stdio`:
 
-1. **Phase 1 — Boot & Serial Hello (`kmain`)** *(implemented on `x86_64-port`, verifying in GitHub Actions CI)*
+1. **Phase 1 — Boot & Serial Hello (`kmain`)** *(verified GREEN in GitHub Actions CI run `50785248443`, commit `7dec165`)*
    - Added `x86_64-unknown-none` target (`rust-toolchain.toml`, `.cargo/config.toml` with `-C relocation-model=static` and 4 KiB page flags), `kernel/linker-x86_64.ld`, and `kernel/build.rs` arch selection (Xen PVH ELF64 direct boot).
    - Gated `kernel/src/arch/mod.rs`, `kernel/src/mm/layout.rs` (canonical 48-bit layout), `kernel/src/main.rs` (`kmain_x86_64`), and `kernel/src/panic.rs` with `#[cfg(target_arch = "...")]` while preserving `aarch64` 100%.
    - Implemented `kernel/src/arch/x86_64/{mod,boot,cpu,gdt,idt,uart16550}.rs` reaching Rust `kmain_x86_64` and printing CPUID info, PVH `hvm_start_info` physical address, layout constants, and GDT/TSS/IDT readiness over COM1 (`0x3F8`).
-   - Added Linux `x86_64` `Accel::Kvm` detection in `xtask/src/qemu.rs`, `x86_64` `syscall`/`ud2` in `libs/rt/src/sys.rs`, and `.github/workflows/x86_64-ci.yml` (`aarch64` check + `x86_64` build + headless QEMU smoke test + artifact upload).
-2. **Phase 2 — Memory, Interrupts, Timer, SMP**
-   - 4-level paging (`arch/x86_64/mmu.rs`) implementing the same W^X + `direct_map` contract as `aarch64::mmu`.
-   - Minimal ACPI RSDP/MADT parser for CPU APIC IDs, LAPIC base, and IOAPIC base (replaces DTB for IRQ/SMP discovery).
-   - LAPIC + IOAPIC interrupt controller + TSC/LAPIC one-shot tickless timer (`arch/x86_64/{apic,timer}.rs`).
-   - Preemptive context switch (`context.rs`) + lazy FXSAVE/XSAVE (`fpu.rs`) + INIT-SIPI AP bring-up (`smp.rs`).
+   - Added Linux `x86_64` `Accel::Kvm` detection in `xtask/src/qemu.rs`, `x86_64` `syscall`/`ud2` in `libs/rt/src/sys.rs`, and `.github/workflows/x86_64-ci.yml`.
+2. **Phase 2 — Memory, Interrupts, Timer, SMP** *(verified GREEN in GitHub Actions CI run `50794499311`, commit `f9ac7f2`, `-smp 2`)*
+   - PVH boot info parser (`arch/x86_64/pvh.rs`): `hvm_start_info` magic/memmap parsing (`127 MiB` across 2 RAM regions, `rsdp=0xf5290`).
+   - Strict 4 KiB W^X 4-level paging (`arch/x86_64/mmu.rs`): `.text` R+X, `.rodata` R+NX, `.data`/`.bss` RW+NX, direct map RW+NX, `IOREMAP_BASE` UC MMIO mapping, AP trampoline `0x8000` R+X / mailbox `0x9000` RW+NX.
+   - Zero-alloc ACPI RSDP/RSDT/XSDT/MADT parser (`arch/x86_64/acpi.rs`), LAPIC/IOAPIC + 8259 PIC masking (`apic.rs`), PIT ch2-calibrated tickless one-shot LAPIC timer (`timer.rs`, `ticks_per_ms=62428`), and IDT IRQ stubs (`0x40`/`0x41`/`0xFF`) + `idt::reload()`.
+   - Cooperative callee-saved context switch (`context.rs`), FXSAVE/FXRSTOR FPU init (`fpu.rs`), and INIT-SIPI-SIPI AP bring-up (`smp.rs`, `online cpus=2/2` on QEMU `q35`).
 3. **Phase 3 — Userspace & `vibe-rt`**
    - `STAR`/`LSTAR`/`SFMASK` MSR setup + `SWAPGS` syscall trampoline.
    - `libs/rt/src/sys.rs` `cfg(target_arch = "x86_64")` `syscall` + `ud2`.
@@ -122,4 +122,4 @@ To avoid swap thrashing / OOM when compiling on this host:
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
   rustup target add x86_64-unknown-none
   ```
-- **Build/CI status:** Local host has no `rustc`/`cargo`/`qemu-system-x86_64`; Phase 1 is verified via GitHub Actions (`.github/workflows/x86_64-ci.yml`), which builds `vibe-kernel` for `x86_64-unknown-none`, checks `aarch64-unknown-none-softfloat` for zero regression, runs the headless QEMU smoke test, and uploads `vibeos-x86_64-phase1` (`vibe-kernel-x86_64.elf` + `serial-x86_64.log`) for local KVM testing.
+- **Build/CI status:** Local host has no `rustc`/`cargo`/`qemu-system-x86_64`; Phases 1 and 2 are verified GREEN via GitHub Actions (`.github/workflows/x86_64-ci.yml`) on mirror repo `ryann4444555-commits/vibeOS` (`vibeos-x86_64-phase2` artifact containing `vibe-kernel-x86_64.elf` + `serial-x86_64.log` for local KVM testing). Note: `deepocean0075-star` is shadow-flagged on GitHub, so CI runs on `ryann`.
