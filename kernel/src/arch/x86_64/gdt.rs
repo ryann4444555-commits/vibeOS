@@ -16,7 +16,7 @@ use core::cell::UnsafeCell;
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use super::cpu;
+use super::{acpi, cpu};
 
 /// Selector for the 64-bit ring-0 kernel code segment (GDT slot 1).
 pub const KERNEL_CS: u16 = 0x08;
@@ -95,30 +95,34 @@ pub struct DescriptorTablePointer {
 }
 
 #[repr(C, align(16))]
-struct AlignedGdt(UnsafeCell<[u64; GDT_ENTRY_COUNT]>);
+struct AlignedGdtPool(UnsafeCell<[[u64; GDT_ENTRY_COUNT]; acpi::MAX_CPUS]>);
 
-// SAFETY: written only once during single-threaded `init()` guarded by `INITIALIZED`; read
-// subsequently by the CPU hardware only.
-unsafe impl Sync for AlignedGdt {}
-
-#[repr(C, align(16))]
-struct AlignedTss(UnsafeCell<TaskStateSegment>);
-
-// SAFETY: initialized once during `init()`; `rsp[0]` is updated via `set_kernel_rsp0` with
-// local interrupts masked (currently BSP TSS; Phase 4 will move TSS per-CPU for SMP userspace).
-unsafe impl Sync for AlignedTss {}
+// SAFETY: slot `cpu_index` is written once during that CPU's initialization and read
+// subsequently by that CPU's hardware only.
+unsafe impl Sync for AlignedGdtPool {}
 
 #[repr(C, align(16))]
-struct AlignedStack(UnsafeCell<[u8; DOUBLE_FAULT_STACK_SIZE]>);
+struct AlignedTssPool(UnsafeCell<[TaskStateSegment; acpi::MAX_CPUS]>);
 
-// SAFETY: used exclusively by hardware as the `#DF` IST1 stack; never accessed as shared data.
-unsafe impl Sync for AlignedStack {}
+// SAFETY: slot `cpu_index` is initialized once for its owning CPU; `rsp[0]` is updated via
+// `set_kernel_rsp0_for` with local interrupts masked.
+unsafe impl Sync for AlignedTssPool {}
 
-static GDT: AlignedGdt = AlignedGdt(UnsafeCell::new([0; GDT_ENTRY_COUNT]));
-static TSS: AlignedTss = AlignedTss(UnsafeCell::new(TaskStateSegment::zeroed()));
-static DOUBLE_FAULT_STACK: AlignedStack =
-    AlignedStack(UnsafeCell::new([0; DOUBLE_FAULT_STACK_SIZE]));
-static INITIALIZED: AtomicBool = AtomicBool::new(false);
+#[repr(C, align(16))]
+struct AlignedStackPool(UnsafeCell<[[u8; DOUBLE_FAULT_STACK_SIZE]; acpi::MAX_CPUS]>);
+
+// SAFETY: slot `cpu_index` is used exclusively by hardware as that CPU's `#DF` IST1 stack.
+unsafe impl Sync for AlignedStackPool {}
+
+static GDTS: AlignedGdtPool =
+    AlignedGdtPool(UnsafeCell::new([[0; GDT_ENTRY_COUNT]; acpi::MAX_CPUS]));
+static TSSS: AlignedTssPool =
+    AlignedTssPool(UnsafeCell::new([TaskStateSegment::zeroed(); acpi::MAX_CPUS]));
+static DOUBLE_FAULT_STACKS: AlignedStackPool =
+    AlignedStackPool(UnsafeCell::new([[0; DOUBLE_FAULT_STACK_SIZE]; acpi::MAX_CPUS]));
+static BSP_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static CPU_INITIALIZED: [AtomicBool; acpi::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; acpi::MAX_CPUS];
 
 fn encode_tss_descriptor(tss_addr: u64) -> (u64, u64) {
     let limit = (size_of::<TaskStateSegment>() - 1) as u64;
@@ -131,27 +135,26 @@ fn encode_tss_descriptor(tss_addr: u64) -> (u64, u64) {
     (low, high)
 }
 
-/// Initializes and loads the permanent higher-half 64-bit GDT (including ring-3 descriptors
-/// ordered for `IA32_STAR`/`SYSRET`) and TSS (with IST1 for `#DF`).
-pub fn init() {
-    if INITIALIZED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
+fn init_cpu_slot(cpu_index: usize) -> Result<(), &'static str> {
+    if cpu_index >= acpi::MAX_CPUS {
+        return Err("gdt: cpu_index out of range");
     }
 
-    let df_stack_top = DOUBLE_FAULT_STACK.0.get() as u64 + DOUBLE_FAULT_STACK_SIZE as u64;
-    let tss_ptr = TSS.0.get();
-    // SAFETY: `INITIALIZED` CAS ensures exclusive access during early single-CPU boot.
+    let df_stack_base = (DOUBLE_FAULT_STACKS.0.get() as *mut u8)
+        .wrapping_add(cpu_index * DOUBLE_FAULT_STACK_SIZE) as u64;
+    let df_stack_top = (df_stack_base + DOUBLE_FAULT_STACK_SIZE as u64) & !15u64;
+
+    let tss_ptr = TSSS.0.get().cast::<TaskStateSegment>().wrapping_add(cpu_index);
+    // SAFETY: `cpu_index < acpi::MAX_CPUS` and slot belongs exclusively to the calling CPU.
     unsafe {
+        tss_ptr.write(TaskStateSegment::zeroed());
         (*tss_ptr).ist[0] = df_stack_top;
         (*tss_ptr).iomap_base = size_of::<TaskStateSegment>() as u16;
     }
 
     let (tss_low, tss_high) = encode_tss_descriptor(tss_ptr as u64);
-    let gdt_ptr = GDT.0.get();
-    // SAFETY: `INITIALIZED` CAS ensures exclusive access during early single-CPU boot.
+    let gdt_ptr = GDTS.0.get().cast::<[u64; GDT_ENTRY_COUNT]>().wrapping_add(cpu_index);
+    // SAFETY: `cpu_index < acpi::MAX_CPUS` and slot belongs exclusively to the calling CPU.
     unsafe {
         (*gdt_ptr)[0] = 0;
         (*gdt_ptr)[1] = DESC_KERNEL_CODE64; // 0x08
@@ -167,31 +170,61 @@ pub fn init() {
         base: gdt_ptr as u64,
     };
 
-    // SAFETY: `GDT` and `TSS` have static lifetime, are initialized above, and describe valid
-    // flat 64-bit ring-0/ring-3 code/data segments and an available 64-bit TSS.
+    CPU_INITIALIZED[cpu_index].store(true, Ordering::Release);
+
+    // SAFETY: this CPU's GDT and TSS slot have static lifetime, are initialized above, and
+    // describe valid flat 64-bit ring-0/ring-3 code/data segments and an available 64-bit TSS.
     unsafe {
         load_gdt(&gdtr);
         reload_segments(KERNEL_CS, KERNEL_DS);
         load_tss(TSS_SEL);
     }
+    Ok(())
 }
 
-/// Updates `TSS.rsp[0]`, the ring-0 stack pointer loaded by hardware on CPL 3 -> 0 interrupts
-/// and exceptions.
-pub fn set_kernel_rsp0(rsp0: u64) {
-    if !INITIALIZED.load(Ordering::Acquire) {
+/// Initializes and loads the BSP's permanent higher-half 64-bit GDT (including ring-3 descriptors
+/// ordered for `IA32_STAR`/`SYSRET`) and TSS (with IST1 for `#DF`).
+pub fn init() {
+    if BSP_INITIALIZED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _ = init_cpu_slot(0);
+}
+
+/// Initializes and loads an Application Processor's own 64-bit GDT (including ring-3 descriptors)
+/// and TSS (with its own IST1 `#DF` stack and `rsp[0]`).
+pub fn init_ap(cpu_index: usize) -> Result<(), &'static str> {
+    if cpu_index == 0 || cpu_index >= acpi::MAX_CPUS {
+        return Err("gdt: invalid AP cpu_index");
+    }
+    init_cpu_slot(cpu_index)
+}
+
+/// Updates `TSS.rsp[0]` for `cpu_index`, the ring-0 stack pointer loaded by hardware on
+/// CPL 3 -> 0 interrupts and exceptions.
+pub fn set_kernel_rsp0_for(cpu_index: usize, rsp0: u64) {
+    if cpu_index >= acpi::MAX_CPUS || !CPU_INITIALIZED[cpu_index].load(Ordering::Acquire) {
         return;
     }
     let flags = cpu::irq_save();
-    let rsp0_ptr = (TSS.0.get() as *mut u8)
+    let tss_ptr = TSSS.0.get().cast::<TaskStateSegment>().wrapping_add(cpu_index);
+    let rsp0_ptr = (tss_ptr as *mut u8)
         .wrapping_add(offset_of!(TaskStateSegment, rsp))
         .cast::<u64>();
-    // SAFETY: `TSS` is initialized and `rsp[0]` is a valid 8-byte slot at offset 4 inside the
-    // packed `TaskStateSegment`; `write_unaligned` avoids unaligned-reference UB.
+    // SAFETY: `TSSS[cpu_index]` is initialized and `rsp[0]` is a valid 8-byte slot at offset 4
+    // inside the packed `TaskStateSegment`; `write_unaligned` avoids unaligned-reference UB.
     unsafe {
         rsp0_ptr.write_unaligned(rsp0);
     }
     cpu::irq_restore(flags);
+}
+
+/// Updates the BSP's `TSS.rsp[0]`.
+pub fn set_kernel_rsp0(rsp0: u64) {
+    set_kernel_rsp0_for(0, rsp0);
 }
 
 /// Loads `gdtr` via `lgdt`.

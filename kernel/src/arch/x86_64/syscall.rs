@@ -133,6 +133,29 @@ unsafe extern "C" {
     fn ring3_selftest_exit(saved_rsp: u64) -> !;
 }
 
+/// Validated loadable ELF64 segment to map with strict W^X + `PTE_USER` for Ring-3 execution.
+#[derive(Clone, Copy, Debug)]
+pub struct Ring3Segment<'a> {
+    pub vaddr: u64,
+    pub memsz: u64,
+    pub data: &'a [u8],
+    pub writable: bool,
+    pub executable: bool,
+}
+
+/// Returns true if `EFER.SCE` and `IA32_LSTAR` are configured for `syscall_entry` on this CPU.
+pub fn is_ready_on_this_cpu() -> bool {
+    let max_ext = cpu::cpuid(0x8000_0000, 0).eax;
+    if max_ext < 0x8000_0001 || (cpu::cpuid(0x8000_0001, 0).edx & CPUID_EXT_SYSCALL) == 0 {
+        return false;
+    }
+    let expected_lstar = &raw const syscall_entry as u64;
+    // SAFETY: `IA32_EFER` and `IA32_LSTAR` are architectural MSRs when `CPUID_EXT_SYSCALL` is set.
+    unsafe {
+        (cpu::rdmsr(IA32_EFER) & EFER_SCE) != 0 && cpu::rdmsr(IA32_LSTAR) == expected_lstar
+    }
+}
+
 /// Optional shared dispatcher hook called for syscalls outside the Ring-3 self-test.
 pub fn set_dispatcher(handler: fn(&mut SyscallFrame)) {
     DISPATCHER_HOOK.store(handler as *const () as usize, Ordering::Release);
@@ -418,6 +441,186 @@ pub fn ring3_self_test() -> Result<(), &'static str> {
         return Err("ring3_self_test: unexpected syscall count delta");
     }
     Ok(())
+}
+
+/// Maps validated ELF64 segments (`segs`, strict W^X + `PTE_USER`) and a RW+NX user stack page
+/// ending at `stack_top` into unused PML4 slot 1, executes `entry` in Ring-3 via `iretq`, handles
+/// `DEBUG_WRITE`/`NOP`/`PROCESS_EXIT` through the real `syscall_entry`/`swapgs`/`sysretq` path,
+/// clears PML4 slot 1 + flushes TLB, and verifies the exit code equals `expected_exit`.
+pub fn exec_ring3_segments(
+    entry: u64,
+    segs: &[Ring3Segment<'_>],
+    stack_top: u64,
+    expected_exit: u64,
+) -> Result<u64, &'static str> {
+    if !is_ready_on_this_cpu() {
+        return Err("exec_ring3_segments: syscall MSRs not initialized on this CPU");
+    }
+    if !percpu::is_initialized() {
+        return Err("exec_ring3_segments: percpu GS base not initialized");
+    }
+    let cr3 = mmu::kernel_cr3();
+    if cr3 == 0 {
+        return Err("exec_ring3_segments: kernel CR3 not initialized");
+    }
+    if segs.is_empty() {
+        return Err("exec_ring3_segments: no segments provided");
+    }
+    if (entry >> 39) as usize != USER_TEST_PML4_INDEX {
+        return Err("exec_ring3_segments: entry outside PML4 slot 1");
+    }
+    if stack_top == 0 || (stack_top & 15) != 0 {
+        return Err("exec_ring3_segments: stack_top unaligned or zero");
+    }
+    let stack_last = stack_top - 1;
+    if (stack_last >> 39) as usize != USER_TEST_PML4_INDEX {
+        return Err("exec_ring3_segments: stack_top outside PML4 slot 1");
+    }
+    let stack_page_va = stack_last & !(mmu::PAGE_SIZE - 1);
+
+    if SELF_TEST_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("exec_ring3_segments: Ring-3 test runner already active");
+    }
+
+    let pml4 = mmu::phys_to_virt(cr3) as *const u64;
+    // SAFETY: `cr3` is the active kernel PML4 mapped via the direct map.
+    let slot1 = unsafe { pml4.add(USER_TEST_PML4_INDEX).read() };
+    if slot1 != 0 {
+        SELF_TEST_ACTIVE.store(false, Ordering::Release);
+        return Err("exec_ring3_segments: PML4 slot 1 already mapped");
+    }
+
+    let mut mapped_pages = [0u64; 32];
+    let mut mapped_count = 0usize;
+
+    let map_all = (|| -> Result<(), &'static str> {
+        for seg in segs {
+            if seg.writable && seg.executable {
+                return Err("exec_ring3_segments: W+X segment rejected");
+            }
+            if seg.memsz == 0 {
+                return Err("exec_ring3_segments: empty segment memsz");
+            }
+            let filesz = seg.data.len() as u64;
+            if filesz > seg.memsz {
+                return Err("exec_ring3_segments: data.len() > memsz");
+            }
+            let seg_end = seg
+                .vaddr
+                .checked_add(seg.memsz)
+                .ok_or("exec_ring3_segments: segment address overflow")?;
+            if seg_end > USER_END as u64
+                || (seg.vaddr >> 39) as usize != USER_TEST_PML4_INDEX
+                || ((seg_end - 1) >> 39) as usize != USER_TEST_PML4_INDEX
+            {
+                return Err("exec_ring3_segments: segment outside PML4 slot 1");
+            }
+
+            let mut flags = mmu::PTE_PRESENT | mmu::PTE_USER;
+            if seg.writable {
+                flags |= mmu::PTE_WRITABLE;
+            }
+            if !seg.executable {
+                flags |= mmu::PTE_NX;
+            }
+
+            let page_start = seg.vaddr & !(mmu::PAGE_SIZE - 1);
+            let page_end = (seg_end + (mmu::PAGE_SIZE - 1)) & !(mmu::PAGE_SIZE - 1);
+            let data_end = seg.vaddr + filesz;
+
+            let mut va = page_start;
+            while va < page_end {
+                if va == stack_page_va {
+                    return Err("exec_ring3_segments: segment overlaps user stack page");
+                }
+                if mapped_pages[..mapped_count].contains(&va) {
+                    return Err("exec_ring3_segments: overlapping segment pages");
+                }
+                if mapped_count >= mapped_pages.len() {
+                    return Err("exec_ring3_segments: too many pages");
+                }
+                let frame = mmu::alloc_frame().ok_or("exec_ring3_segments: out of frames")?;
+                let va_end = va + mmu::PAGE_SIZE;
+                let copy_start = seg.vaddr.max(va);
+                let copy_end = data_end.min(va_end);
+                if copy_start < copy_end {
+                    let src_off = (copy_start - seg.vaddr) as usize;
+                    let dst_off = (copy_start - va) as usize;
+                    let len = (copy_end - copy_start) as usize;
+                    // SAFETY: `frame` is a freshly allocated zeroed 4 KiB frame mapped via the
+                    // direct map; `src_off..src_off+len <= seg.data.len()` and `dst_off+len <= 4096`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            seg.data.as_ptr().add(src_off),
+                            (mmu::phys_to_virt(frame) as *mut u8).add(dst_off),
+                            len,
+                        );
+                    }
+                }
+                mmu::map_4k_in(cr3, va, frame, flags)?;
+                mapped_pages[mapped_count] = va;
+                mapped_count += 1;
+                va += mmu::PAGE_SIZE;
+            }
+        }
+
+        let stack_phys = mmu::alloc_frame().ok_or("exec_ring3_segments: out of stack frames")?;
+        mmu::map_4k_in(
+            cr3,
+            stack_page_va,
+            stack_phys,
+            mmu::PTE_PRESENT | mmu::PTE_WRITABLE | mmu::PTE_USER | mmu::PTE_NX,
+        )?;
+        Ok(())
+    })();
+
+    if let Err(e) = map_all {
+        clear_user_test_pml4(cr3);
+        SELF_TEST_ACTIVE.store(false, Ordering::Release);
+        return Err(e);
+    }
+
+    for &va in &mapped_pages[..mapped_count] {
+        mmu::invlpg(va);
+    }
+    mmu::invlpg(stack_page_va);
+    cpu::mfence();
+
+    let syscall_stack_top =
+        (SYSCALL_STACK.0.get() as u64 + SYSCALL_STACK_SIZE as u64) & !15u64;
+    percpu::set_kernel_rsp(syscall_stack_top);
+    gdt::set_kernel_rsp0(syscall_stack_top);
+
+    SELF_TEST_WRITE_OK.store(false, Ordering::Release);
+    SELF_TEST_EXIT_CODE.store(-1, Ordering::Release);
+    SELF_TEST_SAVED_RSP.store(0, Ordering::Release);
+
+    let count_before = percpu::syscall_count();
+
+    // SAFETY: all segments and stack page are mapped strictly W^X with `PTE_USER` in unused
+    // PML4 slot 1; `percpu`, `gdt`, and `syscall` MSRs are armed on this CPU; and
+    // `SELF_TEST_SAVED_RSP` is written before `iretq` and read on `PROCESS_EXIT`.
+    unsafe {
+        ring3_selftest_enter(entry, stack_top, 0, 0, SELF_TEST_SAVED_RSP.as_ptr());
+    }
+
+    clear_user_test_pml4(cr3);
+    percpu::set_kernel_rsp(0);
+    SELF_TEST_SAVED_RSP.store(0, Ordering::Release);
+    SELF_TEST_ACTIVE.store(false, Ordering::Release);
+
+    let count_after = percpu::syscall_count();
+    let exit_code = SELF_TEST_EXIT_CODE.load(Ordering::Acquire);
+    if count_after <= count_before {
+        return Err("exec_ring3_segments: no syscalls observed");
+    }
+    if exit_code != expected_exit as i64 {
+        return Err("exec_ring3_segments: unexpected exit code");
+    }
+    Ok(exit_code as u64)
 }
 
 global_asm!(

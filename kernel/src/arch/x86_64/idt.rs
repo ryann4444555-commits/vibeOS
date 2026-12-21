@@ -102,6 +102,8 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static IRQ_HANDLER_TIMER: AtomicUsize = AtomicUsize::new(0);
 static IRQ_HANDLER_RESCHED: AtomicUsize = AtomicUsize::new(0);
 static IRQ_HANDLER_SPURIOUS: AtomicUsize = AtomicUsize::new(0);
+static EXTRA_IRQ_HANDLERS: [AtomicUsize; IDT_ENTRIES] =
+    [const { AtomicUsize::new(0) }; IDT_ENTRIES];
 
 unsafe extern "C" {
     static isr_stub_table: [u64; EXCEPTION_STUB_COUNT];
@@ -166,29 +168,34 @@ pub fn reload() {
     }
 }
 
-/// Registers a callback for supported IRQ vectors (`0x40`, `0x41`, `0xFF`).
+/// Registers a callback for IRQ vectors (`0x40`, `0x41`, `0xFF`, or any vector `>= 0x20`).
 pub fn register_irq_handler(vector: u8, handler: fn()) {
     let addr = handler as *const () as usize;
     match vector {
         IRQ_VEC_TIMER => IRQ_HANDLER_TIMER.store(addr, Ordering::Release),
         IRQ_VEC_RESCHED => IRQ_HANDLER_RESCHED.store(addr, Ordering::Release),
         IRQ_VEC_SPURIOUS => IRQ_HANDLER_SPURIOUS.store(addr, Ordering::Release),
+        v if v >= 0x20 => EXTRA_IRQ_HANDLERS[v as usize].store(addr, Ordering::Release),
         _ => {}
     }
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn x86_64_irq_handler(vector: u64) {
-    let addr = match vector as u8 {
+    let vec = vector as u8;
+    let addr = match vec {
         IRQ_VEC_TIMER => IRQ_HANDLER_TIMER.load(Ordering::Acquire),
         IRQ_VEC_RESCHED => IRQ_HANDLER_RESCHED.load(Ordering::Acquire),
         IRQ_VEC_SPURIOUS => IRQ_HANDLER_SPURIOUS.load(Ordering::Acquire),
-        _ => 0,
+        v => EXTRA_IRQ_HANDLERS[v as usize].load(Ordering::Acquire),
     };
     if addr != 0 {
         // SAFETY: `register_irq_handler` only stores valid `fn()` pointers.
         let handler: fn() = unsafe { core::mem::transmute::<usize, fn()>(addr) };
         handler();
+    } else if vec != IRQ_VEC_SPURIOUS {
+        // Acknowledge unhandled non-spurious vectors so LAPIC ISR does not stay wedged.
+        super::apic::eoi();
     }
 }
 
@@ -223,7 +230,15 @@ fn exception_name(vector: u64) -> &'static str {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn x86_64_exception_handler(frame: &TrapFrame) -> ! {
+extern "C" fn x86_64_exception_handler(frame: &mut TrapFrame) {
+    // Recover ring-0 usercopy page faults (#PF, vector 14) via the exception fixup table.
+    if frame.vector == 14 && (frame.cs & 3) == 0 {
+        if let Some(target) = crate::proc::usercopy::fixup_target(frame.rip) {
+            frame.rip = target;
+            return;
+        }
+    }
+
     let name = exception_name(frame.vector);
     uart16550::emergency_write_fmt(format_args!(
         "\n*** EXCEPTION: {} (vector {}) ***\n",
@@ -292,10 +307,25 @@ isr_common:
     cld
     call {handler}
 
-2:
-    cli
-    hlt
-    jmp 2b
+    // Handler returned: restore TrapFrame in exact reverse push order and resume via iretq
+    // (used for recovered ring-0 usercopy #PF fixups).
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rbp
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rbx
+    popq %rax
+    addq $16, %rsp
+    iretq
 
 // Vectors without a hardware error code push a dummy 0.
 isr_stub_0:  pushq $0; pushq $0;  jmp isr_common

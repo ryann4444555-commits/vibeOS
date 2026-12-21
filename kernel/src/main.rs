@@ -161,7 +161,7 @@ fn read_cpu_brand(buf: &mut [u8; 48]) -> Option<&str> {
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain_x86_64(boot_info_phys: u64) -> ! {
     use arch::x86_64::{
-        acpi, apic, context, cpu, fpu, mmu, percpu, pvh, smp, syscall as arch_syscall, timer,
+        acpi, apic, context, cpu, fpu, mmu, pci, percpu, pvh, smp, syscall as arch_syscall, timer,
         uart16550,
     };
     use mm::layout::{DIRECT_MAP_BASE, KERNEL_VBASE, USER_END};
@@ -327,6 +327,91 @@ pub extern "C" fn kmain_x86_64(boot_info_phys: u64) -> ! {
     uart16550::write_str("x86_64: ring3 syscall ok\n");
 
     uart16550::write_str("vibeOS x86_64: phase3 ok\n");
+
+    // 13. Confirm all online CPUs (BSP + APs) completed per-CPU GDT/TSS/GS/syscall init.
+    let ring3_cpus = smp::ring3_ready_cpus();
+    let online_cpus = smp::online_cpus();
+    if ring3_cpus != online_cpus {
+        fail(
+            "smp::ring3_ready_cpus",
+            "not all online CPUs initialized percpu+syscall",
+        );
+    }
+    uart16550::write_fmt(format_args!(
+        "x86_64: apic/smp percpu+syscall ready (cpus={ring3_cpus}/{online_cpus})\n"
+    ));
+
+    // 14. Prove ring-0 #PF recovery on unmapped usercopy via IDT vector 14 fixup table.
+    if let Err(e) = proc::usercopy::x86_64_fault_fixup_self_test() {
+        fail("proc::usercopy::x86_64_fault_fixup_self_test", e);
+    }
+    uart16550::write_str("x86_64: usercopy #pf fixup ok\n");
+
+    // 15. Build, parse, and execute a strict W^X 2-segment EM_X86_64 ELF64 binary in Ring-3.
+    let mut elf_buf = [0u8; 0x2100];
+    let elf_len = match proc::elf::build_ring3_smoke_elf(&mut elf_buf) {
+        Ok(n) => n,
+        Err(e) => fail("proc::elf::build_ring3_smoke_elf", e),
+    };
+    let img = match proc::elf::parse_x86_64(&elf_buf[..elf_len]) {
+        Ok(i) => i,
+        Err(e) => fail("proc::elf::parse_x86_64", e),
+    };
+    let ring3_segs: [arch_syscall::Ring3Segment<'_>; proc::elf::MAX_X86_64_SEGS] =
+        core::array::from_fn(|i| {
+            if i < img.seg_count {
+                let s = &img.segs[i];
+                arch_syscall::Ring3Segment {
+                    vaddr: s.vaddr,
+                    memsz: s.memsz,
+                    data: &elf_buf[s.file_off..s.file_off + s.filesz],
+                    writable: s.is_writable(),
+                    executable: s.is_executable(),
+                }
+            } else {
+                arch_syscall::Ring3Segment {
+                    vaddr: 0,
+                    memsz: 0,
+                    data: &[],
+                    writable: false,
+                    executable: false,
+                }
+            }
+        });
+    const ELF_SMOKE_STACK_TOP: u64 = 0x0000_0080_0040_4000;
+    match arch_syscall::exec_ring3_segments(
+        img.entry,
+        &ring3_segs[..img.seg_count],
+        ELF_SMOKE_STACK_TOP,
+        proc::elf::SMOKE_EXPECTED_EXIT,
+    ) {
+        Ok(code) if code == proc::elf::SMOKE_EXPECTED_EXIT => {
+            uart16550::write_fmt(format_args!(
+                "x86_64: elf64 ring3 exec ok (exit={code})\n"
+            ));
+        }
+        Ok(_) => fail("arch_syscall::exec_ring3_segments", "unexpected exit code"),
+        Err(e) => fail("arch_syscall::exec_ring3_segments", e),
+    }
+
+    // 16. Enumerate PCI devices (MCFG ECAM / legacy 0xCF8) and probe modern VirtIO-PCI devices.
+    let pci_summary = match pci::probe_and_log(boot_info.rsdp_paddr) {
+        Ok(s) => s,
+        Err(e) => fail("pci::probe_and_log", e),
+    };
+    uart16550::write_fmt(format_args!(
+        "x86_64: pci scan ok (total={} virtio={} ecam={})\n",
+        pci_summary.total_devs, pci_summary.virtio_devs, pci_summary.ecam
+    ));
+    if pci_summary.virtio_devs < 1 {
+        fail("pci::probe_and_log", "expected at least 1 VirtIO-PCI device");
+    }
+    uart16550::write_fmt(format_args!(
+        "x86_64: virtio-pci probe ok (virtio={} rng={} gpu={} ecam={})\n",
+        pci_summary.virtio_devs, pci_summary.virtio_rng, pci_summary.virtio_gpu, pci_summary.ecam
+    ));
+
+    uart16550::write_str("vibeOS x86_64: phase4 ok\n");
     uart16550::write_str("x86_64: entering idle hlt loop\n");
 
     loop {

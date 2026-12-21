@@ -10,6 +10,7 @@ pub mod fpu;
 pub mod gdt;
 pub mod idt;
 pub mod mmu;
+pub mod pci;
 pub mod percpu;
 pub mod pvh;
 pub mod smp;

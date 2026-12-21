@@ -15,6 +15,8 @@ pub const MAX_CPUS: usize = 16;
 pub const MAX_IOAPICS: usize = 4;
 /// Maximum number of Interrupt Source Overrides recorded from the MADT.
 pub const MAX_ISOS: usize = 16;
+/// Maximum number of PCIe ECAM allocation entries recorded from the ACPI `MCFG` table.
+pub const MAX_MCFG: usize = 8;
 
 const RSDP_SIGNATURE: &[u8; 8] = b"RSD PTR ";
 const RSDP_V1_LEN: usize = 20;
@@ -50,6 +52,36 @@ pub struct IsoInfo {
     pub irq_source: u8,
     pub gsi: u32,
     pub flags: u16,
+}
+
+/// Parsed PCIe Enhanced Configuration Access Mechanism (ECAM) entry from ACPI `MCFG`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct McfgEntry {
+    pub base: u64,
+    pub segment: u16,
+    pub bus_start: u8,
+    pub bus_end: u8,
+}
+
+/// Summary of the ACPI `MCFG` table.
+#[derive(Clone, Copy, Debug)]
+pub struct McfgInfo {
+    pub entries: [McfgEntry; MAX_MCFG],
+    pub count: usize,
+}
+
+impl McfgInfo {
+    const fn empty() -> Self {
+        Self {
+            entries: [McfgEntry {
+                base: 0,
+                segment: 0,
+                bus_start: 0,
+                bus_end: 0,
+            }; MAX_MCFG],
+            count: 0,
+        }
+    }
 }
 
 /// Summary of the ACPI MADT (`APIC`) table.
@@ -252,7 +284,12 @@ fn read_validated_table(phys: u64) -> Result<(SdtHeader, *const u8), &'static st
     Ok((hdr, ptr))
 }
 
-fn find_madt_in_sdt(sdt_phys: u64, expected_sig: &[u8; 4], entry_size: usize) -> Result<Option<u64>, &'static str> {
+fn find_table_in_sdt(
+    sdt_phys: u64,
+    expected_sig: &[u8; 4],
+    entry_size: usize,
+    target_sig: &[u8; 4],
+) -> Result<Option<u64>, &'static str> {
     let (hdr, ptr) = read_validated_table(sdt_phys)?;
     if &hdr.signature != expected_sig {
         return Err("acpi: unexpected root SDT signature");
@@ -275,11 +312,74 @@ fn find_madt_in_sdt(sdt_phys: u64, expected_sig: &[u8; 4], entry_size: usize) ->
         let t_ptr = mmu::phys_to_virt(table_phys) as *const u8;
         // SAFETY: `table_phys..table_phys + 4` is within `MAX_ACPI_PHYS` and mapped in direct map.
         let sig = unsafe { core::slice::from_raw_parts(t_ptr, 4) };
-        if sig == b"APIC" {
+        if sig == target_sig {
             return Ok(Some(table_phys));
         }
     }
     Ok(None)
+}
+
+fn find_table_by_sig(rsdp: &Rsdp, target_sig: &[u8; 4]) -> Result<Option<u64>, &'static str> {
+    if rsdp.revision >= 2 && rsdp.xsdt_address != 0 {
+        match find_table_in_sdt(rsdp.xsdt_address, b"XSDT", 8, target_sig) {
+            Ok(Some(p)) => return Ok(Some(p)),
+            Ok(None) => {}
+            Err(e) if rsdp.rsdt_address == 0 => return Err(e),
+            Err(_) => {}
+        }
+    }
+    if rsdp.rsdt_address != 0 {
+        return find_table_in_sdt(rsdp.rsdt_address as u64, b"RSDT", 4, target_sig);
+    }
+    Ok(None)
+}
+
+fn parse_mcfg(mcfg_phys: u64) -> Option<McfgInfo> {
+    let (hdr, ptr) = read_validated_table(mcfg_phys).ok()?;
+    if &hdr.signature != b"MCFG" {
+        return None;
+    }
+    let total_len = hdr.length as usize;
+    let mcfg_hdr_len = size_of::<SdtHeader>() + 8; // 36-byte SDT header + 8 reserved bytes
+    if total_len < mcfg_hdr_len {
+        return None;
+    }
+
+    let mut info = McfgInfo::empty();
+    let mut offset = mcfg_hdr_len;
+    while total_len - offset >= 16 && info.count < MAX_MCFG {
+        // SAFETY: `offset + 16 <= total_len` and full table passed checksum/bounds validation.
+        let base = unsafe { read_unaligned(ptr.add(offset).cast::<u64>()) };
+        // SAFETY: `offset + 8..offset + 10` is within the validated 16-byte MCFG entry.
+        let segment = unsafe { read_unaligned(ptr.add(offset + 8).cast::<u16>()) };
+        // SAFETY: `offset + 10` is within the validated 16-byte MCFG entry.
+        let bus_start = unsafe { ptr.add(offset + 10).read() };
+        // SAFETY: `offset + 11` is within the validated 16-byte MCFG entry.
+        let bus_end = unsafe { ptr.add(offset + 11).read() };
+        if base != 0 && bus_start <= bus_end {
+            info.entries[info.count] = McfgEntry {
+                base,
+                segment,
+                bus_start,
+                bus_end,
+            };
+            info.count += 1;
+        }
+        offset += 16;
+    }
+
+    if info.count > 0 { Some(info) } else { None }
+}
+
+/// Finds and parses the ACPI `MCFG` table starting from `rsdp_phys` (or EBDA/BIOS scan if `0`).
+pub fn find_mcfg(rsdp_phys: u64) -> Option<McfgInfo> {
+    let rsdp = if rsdp_phys != 0 {
+        validate_rsdp_at(rsdp_phys)?
+    } else {
+        find_rsdp_scan()?
+    };
+    let mcfg_phys = find_table_by_sig(&rsdp, b"MCFG").ok()??;
+    parse_mcfg(mcfg_phys)
 }
 
 fn parse_madt(madt_phys: u64) -> Result<MadtInfo, &'static str> {
@@ -399,23 +499,8 @@ pub fn parse(rsdp_paddr: u64) -> Result<MadtInfo, &'static str> {
         find_rsdp_scan().ok_or("acpi: RSDP not found in EBDA or BIOS ROM")?
     };
 
-    let madt_phys = if rsdp.revision >= 2 && rsdp.xsdt_address != 0 {
-        match find_madt_in_sdt(rsdp.xsdt_address, b"XSDT", 8) {
-            Ok(Some(p)) => Some(p),
-            Ok(None) => None,
-            Err(e) if rsdp.rsdt_address == 0 => return Err(e),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-
-    let madt_phys = match madt_phys {
-        Some(p) => p,
-        None if rsdp.rsdt_address != 0 => find_madt_in_sdt(rsdp.rsdt_address as u64, b"RSDT", 4)?
-            .ok_or("acpi: MADT (APIC) table not found in RSDT/XSDT")?,
-        None => return Err("acpi: MADT (APIC) table not found and no RSDT fallback"),
-    };
+    let madt_phys = find_table_by_sig(&rsdp, b"APIC")?
+        .ok_or("acpi: MADT (APIC) table not found in RSDT/XSDT")?;
 
     parse_madt(madt_phys)
 }

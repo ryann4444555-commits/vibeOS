@@ -609,6 +609,27 @@ user_copy_fault:
 
         Ok(())
     }
+
+    /// Phase 4 self-test proving ring-0 `#PF` recovery via `idt` vector 14 + [`fixup_target`].
+    ///
+    /// Calls the real [`copy_from_user`] against an unmapped canonical lower-half address and
+    /// verifies it recovers cleanly with `Err` rather than panicking, and confirms a kernel
+    /// upper-half pointer is rejected without faulting.
+    pub fn x86_64_fault_fixup_self_test() -> Result<(), &'static str> {
+        init();
+
+        const UNMAPPED_USER_VA: usize = 0x0000_0000_0001_0000;
+        const KERNEL_UPPER_VA: usize = 0xFFFF_8000_0000_0000;
+
+        let mut buf = [0u8; 8];
+        if copy_from_user(&mut buf, UNMAPPED_USER_VA).is_ok() {
+            return Err("copy_from_user succeeded on unmapped user address");
+        }
+        if copy_from_user(&mut buf, KERNEL_UPPER_VA).is_ok() {
+            return Err("copy_from_user succeeded on kernel upper-half address");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_arch = "x86_64")]

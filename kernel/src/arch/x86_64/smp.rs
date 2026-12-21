@@ -16,10 +16,9 @@ use core::cell::UnsafeCell;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use super::{acpi, apic, cpu, fpu, gdt, idt, mmu, uart16550};
+use super::{acpi, apic, cpu, fpu, gdt, idt, mmu, percpu, syscall, uart16550};
 
 const SIPI_VECTOR: u8 = (mmu::AP_TRAMPOLINE_PHYS >> 12) as u8;
-const IA32_GS_BASE: u32 = 0xC000_0101;
 const AP_STACK_SIZE: usize = 16 * 1024;
 const MAX_AP_STACKS: usize = acpi::MAX_CPUS - 1;
 const MAX_TRAMPOLINE_BYTES: usize = mmu::PAGE_SIZE as usize;
@@ -62,15 +61,9 @@ struct ApStackPool(UnsafeCell<[[u8; AP_STACK_SIZE]; MAX_AP_STACKS]>);
 unsafe impl Sync for ApStackPool {}
 
 static ONLINE_CPUS: AtomicUsize = AtomicUsize::new(1);
-static PER_CPU: [PerCpuSlot; acpi::MAX_CPUS] = [const { PerCpuSlot::new() }; acpi::MAX_CPUS];
+static RING3_READY_APS: AtomicUsize = AtomicUsize::new(0);
+static AP_APIC_IDS: [AtomicU32; acpi::MAX_CPUS] = [const { AtomicU32::new(0) }; acpi::MAX_CPUS];
 static AP_STACKS: ApStackPool = ApStackPool(UnsafeCell::new([[0; AP_STACK_SIZE]; MAX_AP_STACKS]));
-
-/// Shared read-only higher-half GDT loaded by each AP once in 64-bit mode (`A=1` avoids writes).
-static AP_GDT: [u64; 3] = [
-    0x0000_0000_0000_0000, // 0x00: null
-    0x00AF_9B00_0000_FFFF, // 0x08: 64-bit ring-0 code (RX, L=1, A=1)
-    0x00CF_9300_0000_FFFF, // 0x10: 64-bit ring-0 data (RW, A=1)
-];
 
 global_asm!(
     r#"
@@ -182,34 +175,23 @@ unsafe extern "C" {
 extern "C" fn ap_rust_entry(ap_index: u32) -> ! {
     cpu::cli();
 
-    // Switch off the low trampoline GDT onto a permanent higher-half GDT (`A=1`, read-only safe).
-    let gdtr = gdt::DescriptorTablePointer {
-        limit: (size_of::<[u64; 3]>() - 1) as u16,
-        base: AP_GDT.as_ptr() as u64,
-    };
-    // SAFETY: `AP_GDT` is `'static`, contains valid 64-bit ring-0 code/data descriptors with
-    // Accessed bits already set (`KERNEL_CS = 0x08`, `KERNEL_DS = 0x10`).
-    unsafe {
-        gdt::load_gdt(&gdtr);
-        gdt::reload_segments(gdt::KERNEL_CS, gdt::KERNEL_DS);
-    }
-
+    // Load this AP's own 7-entry GDT (with Ring-3 descriptors) and TSS (with IST1 `#DF`).
+    let gdt_ok = gdt::init_ap(ap_index as usize).is_ok();
     idt::reload();
     let apic_id = apic::init_ap();
     let _ = fpu::init();
 
     let slot_idx = ap_index as usize;
-    if slot_idx < PER_CPU.len() {
-        PER_CPU[slot_idx]
-            .apic_id
-            .store(apic_id as u32, Ordering::Relaxed);
-        PER_CPU[slot_idx]
-            .cpu_index
-            .store(ap_index, Ordering::Relaxed);
-        let slot_addr = &PER_CPU[slot_idx] as *const PerCpuSlot as u64;
-        // SAFETY: `IA32_GS_BASE` (`0xC000_0101`) is architectural on all x86_64 CPUs and points
-        // to this AP's `'static` `PerCpuSlot`.
-        unsafe { cpu::wrmsr(IA32_GS_BASE, slot_addr) };
+    if slot_idx < AP_APIC_IDS.len() {
+        AP_APIC_IDS[slot_idx].store(apic_id as u32, Ordering::Release);
+    }
+
+    // Initialize per-CPU GS base (`IA32_GS_BASE`/`IA32_KERNEL_GS_BASE`) and `SYSCALL` MSRs.
+    percpu::init_ap(ap_index, apic_id as u32);
+    syscall::init();
+
+    if gdt_ok && syscall::is_ready_on_this_cpu() {
+        RING3_READY_APS.fetch_add(1, Ordering::AcqRel);
     }
 
     ONLINE_CPUS.fetch_add(1, Ordering::AcqRel);
@@ -247,10 +229,8 @@ fn poll_ready(ready: &AtomicU32, max_spins: usize) -> bool {
 /// Returns the total number of online CPUs including the BSP.
 pub fn bring_up(madt: &acpi::MadtInfo, bsp_apic_id: u8) -> usize {
     ONLINE_CPUS.store(1, Ordering::Release);
-    PER_CPU[0]
-        .apic_id
-        .store(bsp_apic_id as u32, Ordering::Relaxed);
-    PER_CPU[0].cpu_index.store(0, Ordering::Relaxed);
+    RING3_READY_APS.store(0, Ordering::Release);
+    AP_APIC_IDS[0].store(bsp_apic_id as u32, Ordering::Release);
 
     let pml4_phys = mmu::kernel_cr3();
     if pml4_phys == 0 || pml4_phys > u32::MAX as u64 {
@@ -300,6 +280,10 @@ pub fn bring_up(madt: &acpi::MadtInfo, bsp_apic_id: u8) -> usize {
         let stack_base = (AP_STACKS.0.get() as *const u8).wrapping_add(stack_slot * AP_STACK_SIZE);
         let stack_top = ((stack_base as usize) + AP_STACK_SIZE) & !15usize;
 
+        if next_ap_index < AP_APIC_IDS.len() {
+            AP_APIC_IDS[next_ap_index].store(target_apic_id as u32, Ordering::Release);
+        }
+
         ready.store(0, Ordering::Release);
         // SAFETY: no AP is currently reading the mailbox (previous AP completed or timed out).
         unsafe {
@@ -339,4 +323,12 @@ pub fn bring_up(madt: &acpi::MadtInfo, bsp_apic_id: u8) -> usize {
 /// Returns the number of CPUs currently online (including the BSP).
 pub fn online_cpus() -> usize {
     ONLINE_CPUS.load(Ordering::Acquire)
+}
+
+/// Returns the number of online CPUs with per-CPU GDT/TSS, `IA32_GS_BASE`/`IA32_KERNEL_GS_BASE`,
+/// and `SYSCALL` MSRs initialized for Ring-3 transitions.
+pub fn ring3_ready_cpus() -> usize {
+    let ap_ready = RING3_READY_APS.load(Ordering::Acquire);
+    let bsp_ready = usize::from(percpu::is_initialized() && syscall::is_ready_on_this_cpu());
+    ap_ready + bsp_ready
 }

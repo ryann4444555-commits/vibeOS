@@ -229,14 +229,48 @@ pub fn load(vm: &Vm, img: &Image) -> KResult<usize> {
     Ok(parsed.entry)
 }
 
-/// Zero-allocation validator for static `EM_X86_64` ELF64 (`ET_EXEC`) images.
+#[cfg(target_arch = "x86_64")]
+pub const MAX_X86_64_SEGS: usize = 8;
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct X86_64Segment {
+    pub vaddr: u64,
+    pub memsz: u64,
+    pub file_off: usize,
+    pub filesz: usize,
+    pub flags: u32,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl X86_64Segment {
+    #[inline]
+    pub const fn is_writable(&self) -> bool {
+        self.flags & PF_W != 0
+    }
+
+    #[inline]
+    pub const fn is_executable(&self) -> bool {
+        self.flags & PF_X != 0
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct X86_64ElfImage {
+    pub entry: u64,
+    pub segs: [X86_64Segment; MAX_X86_64_SEGS],
+    pub seg_count: usize,
+}
+
+/// Zero-allocation parser for static `EM_X86_64` ELF64 (`ET_EXEC`) images.
 ///
 /// Checks ELF64/LE/v1 header, `e_machine == EM_X86_64` (62), program header bounds, `PT_LOAD`
 /// strict W^X (`!(PF_W && PF_X)`), canonical lower-half bounds (`USER_MIN <= vaddr` and
 /// `vaddr + memsz <= USER_END` with overflow checks), page congruence, non-overlapping segment
 /// page ranges, and that `e_entry` falls within an executable `PT_LOAD` segment.
 #[cfg(target_arch = "x86_64")]
-pub fn validate_x86_64(bytes: &[u8]) -> Result<usize, &'static str> {
+pub fn parse_x86_64(bytes: &[u8]) -> Result<X86_64ElfImage, &'static str> {
     let size = bytes.len();
     if size < 64 {
         return Err("elf buffer smaller than ELF64 header");
@@ -252,7 +286,7 @@ pub fn validate_x86_64(bytes: &[u8]) -> Result<usize, &'static str> {
         return Err("ELF machine is not EM_X86_64");
     }
 
-    let entry = u64_at(eh, 0x18);
+    let entry = u64_at(eh, 0x18) as u64;
     let phoff = u64_at(eh, 0x20);
     let phentsize = u16_at(eh, 0x36) as usize;
     let phnum = u16_at(eh, 0x38) as usize;
@@ -268,7 +302,7 @@ pub fn validate_x86_64(bytes: &[u8]) -> Result<usize, &'static str> {
         .ok_or("program headers out of bounds")?;
     let ph = &bytes[phoff..ph_end];
 
-    let mut segs = [(0usize, 0usize, 0u32); MAX_PHDRS];
+    let mut segs = [X86_64Segment::default(); MAX_X86_64_SEGS];
     let mut seg_count = 0usize;
 
     for i in 0..phnum {
@@ -303,7 +337,16 @@ pub fn validate_x86_64(bytes: &[u8]) -> Result<usize, &'static str> {
         if s.vaddr % PAGE_SIZE != s.offset % PAGE_SIZE {
             return Err("PT_LOAD vaddr/offset not page congruent");
         }
-        segs[seg_count] = (s.vaddr, mem_end, s.flags);
+        if seg_count >= MAX_X86_64_SEGS {
+            return Err("ELF exceeds MAX_X86_64_SEGS PT_LOAD segments");
+        }
+        segs[seg_count] = X86_64Segment {
+            vaddr: s.vaddr as u64,
+            memsz: s.memsz as u64,
+            file_off: s.offset,
+            filesz: s.filesz,
+            flags: s.flags,
+        };
         seg_count += 1;
     }
 
@@ -311,18 +354,20 @@ pub fn validate_x86_64(bytes: &[u8]) -> Result<usize, &'static str> {
         return Err("ELF contains no non-empty PT_LOAD segments");
     }
 
-    let page_mask = !(PAGE_SIZE - 1);
+    let page_mask = !((PAGE_SIZE as u64) - 1);
     for i in 0..seg_count {
-        let a_start = segs[i].0 & page_mask;
+        let a_start = segs[i].vaddr & page_mask;
         let a_end = segs[i]
-            .1
-            .checked_next_multiple_of(PAGE_SIZE)
+            .vaddr
+            .checked_add(segs[i].memsz)
+            .and_then(|e| e.checked_next_multiple_of(PAGE_SIZE as u64))
             .ok_or("PT_LOAD page end overflow")?;
         for j in (i + 1)..seg_count {
-            let b_start = segs[j].0 & page_mask;
+            let b_start = segs[j].vaddr & page_mask;
             let b_end = segs[j]
-                .1
-                .checked_next_multiple_of(PAGE_SIZE)
+                .vaddr
+                .checked_add(segs[j].memsz)
+                .and_then(|e| e.checked_next_multiple_of(PAGE_SIZE as u64))
                 .ok_or("PT_LOAD page end overflow")?;
             if a_start < b_end && b_start < a_end {
                 return Err("overlapping PT_LOAD segments");
@@ -330,14 +375,149 @@ pub fn validate_x86_64(bytes: &[u8]) -> Result<usize, &'static str> {
         }
     }
 
-    let in_exec = segs[..seg_count]
-        .iter()
-        .any(|&(start, end, flags)| flags & PF_X != 0 && (start..end).contains(&entry));
+    let in_exec = segs[..seg_count].iter().any(|s| {
+        s.flags & PF_X != 0
+            && entry >= s.vaddr
+            && s.vaddr.checked_add(s.memsz).is_some_and(|end| entry < end)
+    });
     if !in_exec {
         return Err("ELF entry point not inside an executable PT_LOAD segment");
     }
 
-    Ok(entry)
+    Ok(X86_64ElfImage {
+        entry,
+        segs,
+        seg_count,
+    })
+}
+
+/// Zero-allocation validator for static `EM_X86_64` ELF64 (`ET_EXEC`) images.
+#[cfg(target_arch = "x86_64")]
+pub fn validate_x86_64(bytes: &[u8]) -> Result<usize, &'static str> {
+    parse_x86_64(bytes).map(|img| img.entry as usize)
+}
+
+#[cfg(target_arch = "x86_64")]
+const SMOKE_TEXT_VA: u64 = 0x0000_0080_0040_0000;
+#[cfg(target_arch = "x86_64")]
+const SMOKE_RODATA_VA: u64 = 0x0000_0080_0040_1000;
+#[cfg(target_arch = "x86_64")]
+const SMOKE_TEXT_FILE_OFF: usize = 0x1000;
+#[cfg(target_arch = "x86_64")]
+const SMOKE_RODATA_FILE_OFF: usize = 0x2000;
+#[cfg(target_arch = "x86_64")]
+const SMOKE_MSG: &[u8] = b"x86_64: hello from elf64 ring3\n";
+#[cfg(target_arch = "x86_64")]
+pub const SMOKE_EXPECTED_EXIT: u64 = 7;
+
+#[cfg(target_arch = "x86_64")]
+const _: () = {
+    assert!(vibe_abi::sys::NOP == 0);
+    assert!(vibe_abi::sys::DEBUG_WRITE == 1);
+    assert!(vibe_abi::sys::PROCESS_EXIT == 11);
+    assert!(SMOKE_MSG.len() == 31);
+    assert!(SMOKE_EXPECTED_EXIT == 7);
+    assert!(SMOKE_RODATA_VA - (SMOKE_TEXT_VA + 0x14) == 0x0FEC);
+};
+
+// Position-independent Ring-3 payload mapped at `SMOKE_TEXT_VA` (R+X), reading `SMOKE_MSG`
+// from `SMOKE_RODATA_VA` (R-only):
+//   0x00: 66 8c c8              mov ax, cs
+//   0x03: 66 83 e0 03           and ax, 3
+//   0x07: 66 83 f8 03           cmp ax, 3
+//   0x0b: 75 45                 jne 0x52 (fail)
+//   0x0d: 48 8d 3d ec 0f 00 00  lea rdi, [rip + 0x0fec]  ; 0x0000_0080_0040_1000
+//   0x14: be 1f 00 00 00        mov esi, 31              ; SMOKE_MSG.len()
+//   0x19: b8 01 00 00 00        mov eax, 1               ; sys::DEBUG_WRITE
+//   0x1e: 0f 05                 syscall
+//   0x20: 48 83 f8 1f           cmp rax, 31
+//   0x24: 75 2c                 jne 0x52 (fail)
+//   0x26: bf 78 56 34 12        mov edi, 0x12345678
+//   0x2b: 31 c0                 xor eax, eax             ; sys::NOP
+//   0x2d: 0f 05                 syscall
+//   0x2f: 48 85 c0              test rax, rax
+//   0x32: 75 1e                 jne 0x52 (fail)
+//   0x34: 48 81 ff 78 56 34 12  cmp rdi, 0x12345678
+//   0x3b: 75 15                 jne 0x52 (fail)
+//   0x3d: 57                    push rdi
+//   0x3e: 5e                    pop rsi
+//   0x3f: 48 39 f7              cmp rdi, rsi
+//   0x42: 75 0e                 jne 0x52 (fail)
+//   0x44: b8 0b 00 00 00        mov eax, 11              ; sys::PROCESS_EXIT
+//   0x49: bf 07 00 00 00        mov edi, 7               ; SMOKE_EXPECTED_EXIT
+//   0x4e: 0f 05                 syscall
+//   0x50: 0f 0b                 ud2
+//   0x52: b8 0b 00 00 00        mov eax, 11              ; sys::PROCESS_EXIT (fail)
+//   0x57: bf 01 00 00 00        mov edi, 1
+//   0x5c: 0f 05                 syscall
+//   0x5e: 0f 0b                 ud2
+#[cfg(target_arch = "x86_64")]
+const SMOKE_CODE: [u8; 96] = [
+    0x66, 0x8C, 0xC8,
+    0x66, 0x83, 0xE0, 0x03,
+    0x66, 0x83, 0xF8, 0x03,
+    0x75, 0x45,
+    0x48, 0x8D, 0x3D, 0xEC, 0x0F, 0x00, 0x00,
+    0xBE, 0x1F, 0x00, 0x00, 0x00,
+    0xB8, 0x01, 0x00, 0x00, 0x00,
+    0x0F, 0x05,
+    0x48, 0x83, 0xF8, 0x1F,
+    0x75, 0x2C,
+    0xBF, 0x78, 0x56, 0x34, 0x12,
+    0x31, 0xC0,
+    0x0F, 0x05,
+    0x48, 0x85, 0xC0,
+    0x75, 0x1E,
+    0x48, 0x81, 0xFF, 0x78, 0x56, 0x34, 0x12,
+    0x75, 0x15,
+    0x57,
+    0x5E,
+    0x48, 0x39, 0xF7,
+    0x75, 0x0E,
+    0xB8, 0x0B, 0x00, 0x00, 0x00,
+    0xBF, 0x07, 0x00, 0x00, 0x00,
+    0x0F, 0x05,
+    0x0F, 0x0B,
+    0xB8, 0x0B, 0x00, 0x00, 0x00,
+    0xBF, 0x01, 0x00, 0x00, 0x00,
+    0x0F, 0x05,
+    0x0F, 0x0B,
+];
+
+/// Writes a self-contained, strict W^X 2-segment `EM_X86_64` ELF64 smoke image into `buf`
+/// (`.text` R+X at `0x0000_0080_0040_0000`, `.rodata` R-only at `0x0000_0080_0040_1000`),
+/// returning the total image length in bytes.
+#[cfg(target_arch = "x86_64")]
+pub fn build_ring3_smoke_elf(buf: &mut [u8]) -> Result<usize, &'static str> {
+    let total = SMOKE_RODATA_FILE_OFF
+        .checked_add(SMOKE_MSG.len())
+        .ok_or("smoke ELF size overflow")?;
+    if buf.len() < total {
+        return Err("buffer too small for ring3 smoke ELF64");
+    }
+    buf[..total].fill(0);
+    write_ehdr(&mut buf[..total], EM_X86_64, SMOKE_TEXT_VA, 2);
+    write_phdr(
+        &mut buf[..total],
+        0,
+        PF_R | PF_X,
+        SMOKE_TEXT_FILE_OFF as u64,
+        SMOKE_TEXT_VA,
+        SMOKE_CODE.len() as u64,
+        SMOKE_CODE.len() as u64,
+    );
+    write_phdr(
+        &mut buf[..total],
+        1,
+        PF_R,
+        SMOKE_RODATA_FILE_OFF as u64,
+        SMOKE_RODATA_VA,
+        SMOKE_MSG.len() as u64,
+        SMOKE_MSG.len() as u64,
+    );
+    buf[SMOKE_TEXT_FILE_OFF..SMOKE_TEXT_FILE_OFF + SMOKE_CODE.len()].copy_from_slice(&SMOKE_CODE);
+    buf[SMOKE_RODATA_FILE_OFF..SMOKE_RODATA_FILE_OFF + SMOKE_MSG.len()].copy_from_slice(SMOKE_MSG);
+    Ok(total)
 }
 
 #[cfg(target_arch = "x86_64")]

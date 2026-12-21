@@ -56,6 +56,20 @@ fn row(b: &mut Builder<'_, Msg>, name: &str, value: &str) -> WidgetId {
     id
 }
 
+#[cfg(target_arch = "aarch64")]
+const ARCH_NAME: &str = "arm64";
+#[cfg(target_arch = "x86_64")]
+const ARCH_NAME: &str = "x86_64";
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+const ARCH_NAME: &str = "unknown";
+
+#[cfg(target_arch = "aarch64")]
+const PLATFORM_NAME: &str = "QEMU virt";
+#[cfg(target_arch = "x86_64")]
+const PLATFORM_NAME: &str = "QEMU q35";
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+const PLATFORM_NAME: &str = "unknown";
+
 impl About {
     fn new(ui: &mut Ui<Msg>, cx: &Context<Msg>) -> About {
         let si = sysinfo::system().ok();
@@ -79,8 +93,10 @@ impl About {
                         b.column().spacing(2).fill().children(|b| {
                             b.title("vibeOS");
                             b.caption(&format!(
-                                "Version {} \u{b7} arm64 \u{b7} QEMU virt",
-                                env!("CARGO_PKG_VERSION")
+                                "Version {} \u{b7} {} \u{b7} {}",
+                                env!("CARGO_PKG_VERSION"),
+                                ARCH_NAME,
+                                PLATFORM_NAME
                             ));
                         });
                     });
@@ -89,8 +105,9 @@ impl About {
                             b,
                             "Processor",
                             &format!(
-                                "{} \u{d7} arm64 CPU{}",
+                                "{} \u{d7} {} CPU{}",
                                 cpus,
+                                ARCH_NAME,
                                 if cpus == 1 { "" } else { "s" }
                             ),
                         );
@@ -150,8 +167,10 @@ impl About {
     fn summary(&self) -> String {
         let s = sysinfo::system().ok();
         format!(
-            "vibeOS {} (arm64, QEMU virt)\nCPUs: {}\nMemory: {} MiB\nUptime: {}\nCommand line: {}\n",
+            "vibeOS {} ({}, {})\nCPUs: {}\nMemory: {} MiB\nUptime: {}\nCommand line: {}\n",
             env!("CARGO_PKG_VERSION"),
+            ARCH_NAME,
+            PLATFORM_NAME,
             self.cpus,
             s.map_or(0, |s| mib(s.total_ram)),
             s.map_or(String::new(), |s| uptime_text(s.uptime_ns)),

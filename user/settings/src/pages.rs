@@ -437,6 +437,20 @@ fn about(b: &mut Builder<'_, Msg>) -> WidgetId {
     let si = sysinfo::system().ok();
     let cpus = si.map_or(1, |s| s.cpu_count);
     let mem = si.map_or(0, |s| s.total_ram / (1024 * 1024));
+    #[cfg(target_arch = "aarch64")]
+    const ARCH_NAME: &str = "arm64";
+    #[cfg(target_arch = "x86_64")]
+    const ARCH_NAME: &str = "x86_64";
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    const ARCH_NAME: &str = "unknown";
+
+    #[cfg(target_arch = "aarch64")]
+    const PLATFORM_NAME: &str = "QEMU virt";
+    #[cfg(target_arch = "x86_64")]
+    const PLATFORM_NAME: &str = "QEMU q35";
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    const PLATFORM_NAME: &str = "unknown";
+
     page(
         b,
         "About",
@@ -451,8 +465,10 @@ fn about(b: &mut Builder<'_, Msg>) -> WidgetId {
                         b.column().spacing(2).fill().children(|b| {
                             b.title("vibeOS");
                             b.caption(&format!(
-                                "Version {} \u{b7} arm64 \u{b7} QEMU virt",
-                                env!("CARGO_PKG_VERSION")
+                                "Version {} \u{b7} {} \u{b7} {}",
+                                env!("CARGO_PKG_VERSION"),
+                                ARCH_NAME,
+                                PLATFORM_NAME
                             ));
                         });
                     });
@@ -461,8 +477,9 @@ fn about(b: &mut Builder<'_, Msg>) -> WidgetId {
                     (
                         "Processor",
                         format!(
-                            "{} \u{d7} arm64 CPU{}",
+                            "{} \u{d7} {} CPU{}",
                             cpus,
+                            ARCH_NAME,
                             if cpus == 1 { "" } else { "s" }
                         ),
                     ),

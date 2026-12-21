@@ -191,11 +191,27 @@ impl Shell {
             }
             "uname" => {
                 if args.first() == Some(&"-a") {
+                    #[cfg(target_arch = "aarch64")]
+                    const ARCH_NAME: &str = "arm64";
+                    #[cfg(target_arch = "x86_64")]
+                    const ARCH_NAME: &str = "x86_64";
+                    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                    const ARCH_NAME: &str = "unknown";
+
+                    #[cfg(target_arch = "aarch64")]
+                    const PLATFORM_NAME: &str = "QEMU virt";
+                    #[cfg(target_arch = "x86_64")]
+                    const PLATFORM_NAME: &str = "QEMU q35";
+                    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                    const PLATFORM_NAME: &str = "unknown";
+
                     let cpus = sysinfo::system().map_or(1, |s| s.cpu_count);
                     out!(
                         self,
-                        "vibeOS {} arm64 QEMU virt ({} CPU{})\n",
+                        "vibeOS {} {} {} ({} CPU{})\n",
                         env!("CARGO_PKG_VERSION"),
+                        ARCH_NAME,
+                        PLATFORM_NAME,
                         cpus,
                         if cpus == 1 { "" } else { "s" }
                     );
