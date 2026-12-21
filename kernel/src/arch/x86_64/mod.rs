@@ -6,6 +6,7 @@ pub mod gdt;
 pub mod idt;
 pub mod uart16550;
 
+#[allow(unused_imports)]
 pub use idt::TrapFrame;
 
 /// Initializes early x86_64 platform state: COM1 serial console, permanent 64-bit GDT/TSS, and IDT.

@@ -66,8 +66,6 @@ SECTIONS
     __boot_pt_end = .;
     __boot_end = .;
 
-    ASSERT(__boot_end <= KERNEL_PHYS_BASE, "x86_64 .boot sections overlap KERNEL_PHYS_BASE");
-
     /* ---- Higher-half kernel sections (VMA = 0xFFFFFFFF80000000+, LMA = 0x00400000+) ---- */
     . = KERNEL_VBASE;
     __kernel_start = .;
@@ -114,3 +112,5 @@ SECTIONS
         *(.note.GNU-stack)
     }
 }
+
+ASSERT(__boot_end <= KERNEL_PHYS_BASE, "x86_64 .boot sections overlap KERNEL_PHYS_BASE")
