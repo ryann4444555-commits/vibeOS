@@ -52,7 +52,7 @@ jobs:
       - name: Build & inspect linked x86_64 userland ELFs (true, false)
         run: |
           RUSTFLAGS="-C code-model=small -C relocation-model=static -C link-arg=-T$PWD/user/linker-x86_64.ld -C link-arg=-zmax-page-size=4096 -C link-arg=-zcommon-page-size=4096 -C link-arg=-zseparate-loadable-segments -C force-unwind-tables=no" \
-            cargo build --release -p true -p false --target x86_64-unknown-none
+            cargo build --release --config profile.release.lto=false -p true -p false --target x86_64-unknown-none
 
           mkdir -p ci-artifacts
           for bin in true false; do
