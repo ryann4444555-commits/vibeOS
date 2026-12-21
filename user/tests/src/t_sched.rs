@@ -5,6 +5,7 @@
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+#[cfg(target_arch = "aarch64")]
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -78,6 +79,7 @@ fn spread_processes() {
 /// Like `t_stress::fp_work`, but every other 1024 iterations it sleeps 20 us instead of
 /// yielding: each sleep is a wake-up the scheduler may place on another CPU. All 32 SIMD
 /// registers and FPCR stay loaded throughout.
+#[cfg(target_arch = "aarch64")]
 fn fp_sleepy(id: u64, dur: Duration) -> bool {
     let mut pattern = [0u64; 64];
     for (i, p) in pattern.iter_mut().enumerate() {
@@ -151,6 +153,25 @@ fn fp_sleepy(id: u64, dur: Duration) -> bool {
         if out != pattern || fpcr & (3 << 22) != mode {
             return false;
         }
+    }
+    true
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn fp_sleepy(id: u64, dur: Duration) -> bool {
+    let t = Instant::now();
+    let mut step = 0u64;
+    while t.elapsed() < dur {
+        let x = core::hint::black_box(id as f64 + 0.5);
+        if (x * 2.0 - 1.0) as u64 != id * 2 {
+            return false;
+        }
+        if step.is_multiple_of(2) {
+            thread::yield_now();
+        } else {
+            vibe_rt::time::sleep(Duration::from_micros(20));
+        }
+        step += 1;
     }
     true
 }

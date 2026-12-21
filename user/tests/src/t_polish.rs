@@ -871,25 +871,47 @@ fn bench_hot_paths() {
 /// `child:polish.counterpoke <vct|pct|frq>`: reads a generic-timer register from EL0; must trap
 /// (`CNTKCTL_EL1 = 0`); exits 0 if it did not.
 fn counter_poke_child(args: &[&str]) -> i32 {
-    let v: u64;
-    // SAFETY: probing system registers from EL0; a trap kills this process.
-    unsafe {
-        match args.first().copied().unwrap_or("vct") {
-            "pct" => core::arch::asm!("mrs {0}, cntpct_el0", out(reg) v),
-            "vtl" => core::arch::asm!("mrs {0}, cntv_tval_el0", out(reg) v),
-            _ => core::arch::asm!("mrs {0}, cntvct_el0", out(reg) v),
+    #[cfg(target_arch = "aarch64")]
+    {
+        let v: u64;
+        // SAFETY: probing system registers from EL0; a trap kills this process.
+        unsafe {
+            match args.first().copied().unwrap_or("vct") {
+                "pct" => core::arch::asm!("mrs {0}, cntpct_el0", out(reg) v),
+                "vtl" => core::arch::asm!("mrs {0}, cntv_tval_el0", out(reg) v),
+                _ => core::arch::asm!("mrs {0}, cntvct_el0", out(reg) v),
+            }
         }
+        core::hint::black_box(v);
     }
-    core::hint::black_box(v);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _ = args;
+        let lo: u32;
+        let hi: u32;
+        // SAFETY: probes RDTSC from Ring-3; traps with #GP when CR4.TSD is set.
+        unsafe {
+            core::arch::asm!(
+                "rdtsc",
+                out("eax") lo,
+                out("edx") hi,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        core::hint::black_box(((hi as u64) << 32) | lo as u64);
+    }
     0
 }
 
 /// Userspace reads time through `CLOCK_GET`; the counters and timers are the kernel's.
 fn el0_counters() {
+    #[cfg(target_arch = "aarch64")]
     for op in ["vct", "pct", "vtl"] {
         let p = crate::child("polish.counterpoke", &[op], Vec::new(), None);
         check_eq!(p.wait().unwrap(), vibe_rt::abi::EXIT_FAULT);
     }
+    #[cfg(not(target_arch = "aarch64"))]
+    println!("  (generic-timer EL0 counter trap check is aarch64-only: skipped)");
 }
 
 /// `child:polish.cursorexit`: becomes the display controller (tracking on, cursor shown), says

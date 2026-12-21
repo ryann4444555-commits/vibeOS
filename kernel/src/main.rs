@@ -44,6 +44,13 @@ mod panic;
 mod percpu;
 #[cfg(target_arch = "aarch64")]
 mod proc;
+#[cfg(target_arch = "x86_64")]
+mod proc {
+    #[allow(dead_code)]
+    pub mod elf;
+    #[allow(dead_code)]
+    pub mod usercopy;
+}
 #[cfg(target_arch = "aarch64")]
 mod random;
 #[cfg(target_arch = "aarch64")]
@@ -52,7 +59,6 @@ mod sched;
 mod smp;
 #[cfg(target_arch = "aarch64")]
 mod sync;
-#[cfg(target_arch = "aarch64")]
 mod syscall;
 #[cfg(target_arch = "aarch64")]
 mod test;
@@ -154,7 +160,10 @@ fn read_cpu_brand(buf: &mut [u8; 48]) -> Option<&str> {
 #[cfg(target_arch = "x86_64")]
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain_x86_64(boot_info_phys: u64) -> ! {
-    use arch::x86_64::{acpi, apic, context, cpu, fpu, mmu, pvh, smp, timer, uart16550};
+    use arch::x86_64::{
+        acpi, apic, context, cpu, fpu, mmu, percpu, pvh, smp, syscall as arch_syscall, timer,
+        uart16550,
+    };
     use mm::layout::{DIRECT_MAP_BASE, KERNEL_VBASE, USER_END};
 
     arch::x86_64::early_init();
@@ -293,6 +302,31 @@ pub extern "C" fn kmain_x86_64(boot_info_phys: u64) -> ! {
     ));
 
     uart16550::write_str("vibeOS x86_64: phase2 ok\n");
+
+    // 9. Initialize BSP per-CPU GS state and syscall MSRs (EFER.SCE, STAR, LSTAR, SFMASK).
+    percpu::init_bsp(bsp_apic_id as u32);
+    arch_syscall::init();
+    uart16550::write_str("x86_64: syscall msr ready\n");
+
+    // 10. Validate usercopy canonical lower-half bounds checks and SMAP detection.
+    if let Err(e) = proc::usercopy::x86_64_self_test() {
+        fail("proc::usercopy::x86_64_self_test", e);
+    }
+    uart16550::write_str("x86_64: usercopy check ok\n");
+
+    // 11. Validate EM_X86_64 ELF64 header, W^X, bounds, and overlap checks.
+    if let Err(e) = proc::elf::x86_64_self_test() {
+        fail("proc::elf::x86_64_self_test", e);
+    }
+    uart16550::write_str("x86_64: elf em_x86_64 ok\n");
+
+    // 12. Execute real Ring-3 code invoking syscall/swapgs/sysretq and return to Ring-0.
+    if let Err(e) = arch_syscall::ring3_self_test() {
+        fail("arch_syscall::ring3_self_test", e);
+    }
+    uart16550::write_str("x86_64: ring3 syscall ok\n");
+
+    uart16550::write_str("vibeOS x86_64: phase3 ok\n");
     uart16550::write_str("x86_64: entering idle hlt loop\n");
 
     loop {

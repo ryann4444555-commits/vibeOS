@@ -328,7 +328,10 @@ fn crash(kind: &str) -> i32 {
                 f();
             }
             "jump_to_data" => {
+                #[cfg(target_arch = "aarch64")]
                 let b = alloc::boxed::Box::new([0xd503_201fu32; 16]); // NOPs on the heap
+                #[cfg(target_arch = "x86_64")]
+                let b = alloc::boxed::Box::new([0x9090_9090u32; 16]); // NOPs on the heap
                 let f: extern "C" fn() = core::mem::transmute(b.as_ptr());
                 f();
             }
@@ -337,23 +340,47 @@ fn crash(kind: &str) -> i32 {
                 f();
             }
             "stack_overflow" => {
+                #[cfg(target_arch = "aarch64")]
                 asm!(
                     "2: sub sp, sp, #4096",
                     "str xzr, [sp]",
                     "b 2b",
                     options(noreturn)
                 );
+                #[cfg(target_arch = "x86_64")]
+                asm!(
+                    "2:",
+                    "sub rsp, 4096",
+                    "mov qword ptr [rsp], 0",
+                    "jmp 2b",
+                    options(noreturn)
+                );
             }
             "undefined" => {
+                #[cfg(target_arch = "aarch64")]
                 asm!("udf #0", options(noreturn));
+                #[cfg(target_arch = "x86_64")]
+                asm!("ud2", options(noreturn));
             }
             "brk" => {
+                #[cfg(target_arch = "aarch64")]
                 asm!("brk #1", options(noreturn));
+                #[cfg(target_arch = "x86_64")]
+                asm!("int3", options(noreturn));
             }
             "sysreg" => {
-                let v: u64;
-                asm!("mrs {}, sctlr_el1", out(reg) v);
-                core::hint::black_box(v);
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let v: u64;
+                    asm!("mrs {}, sctlr_el1", out(reg) v);
+                    core::hint::black_box(v);
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let v: u64;
+                    asm!("mov {}, cr0", out(reg) v, options(nomem, nostack, preserves_flags));
+                    core::hint::black_box(v);
+                }
             }
             "write_text" => {
                 core::ptr::write_volatile(target_fn as *const () as *mut u32, 0);
@@ -362,6 +389,7 @@ fn crash(kind: &str) -> i32 {
                 core::ptr::write_volatile(RODATA.as_ptr() as *mut u8, 0);
             }
             "misaligned_sp" => {
+                #[cfg(target_arch = "aarch64")]
                 asm!(
                     "mov x9, sp",
                     "sub x9, x9, #3",
@@ -369,13 +397,33 @@ fn crash(kind: &str) -> i32 {
                     "str xzr, [sp]",
                     options(noreturn)
                 );
+                #[cfg(target_arch = "x86_64")]
+                asm!(
+                    "sub rsp, 3",
+                    "mov qword ptr [rsp], 0",
+                    "ud2",
+                    options(noreturn)
+                );
             }
             "unaligned_atomic" => {
                 let b = alloc::boxed::Box::new([0u64; 4]);
                 let p = (b.as_ptr() as usize + 1) as *const u64;
-                let v: u64;
-                asm!("ldxr {}, [{}]", out(reg) v, in(reg) p);
-                core::hint::black_box(v);
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let v: u64;
+                    asm!("ldxr {}, [{}]", out(reg) v, in(reg) p);
+                    core::hint::black_box(v);
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    asm!(
+                        "lock cmpxchg [{p}], {v}",
+                        p = in(reg) p,
+                        v = in(reg) 0u64,
+                        inout("rax") 0u64 => _,
+                        options(nostack),
+                    );
+                }
             }
             "use_after_unmap" => {
                 let v = Vmo::create(8192).unwrap();

@@ -10,8 +10,10 @@ pub mod fpu;
 pub mod gdt;
 pub mod idt;
 pub mod mmu;
+pub mod percpu;
 pub mod pvh;
 pub mod smp;
+pub mod syscall;
 pub mod timer;
 pub mod uart16550;
 

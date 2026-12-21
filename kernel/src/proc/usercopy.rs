@@ -14,14 +14,20 @@
 //!
 //! Never call these while holding the process VM lock (the fault path takes it).
 
+#[cfg(target_arch = "aarch64")]
 use core::arch::global_asm;
+#[cfg(target_arch = "aarch64")]
 use core::mem::{MaybeUninit, size_of};
+#[cfg(target_arch = "aarch64")]
 use core::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(target_arch = "aarch64")]
 use vibe_abi::limits::{USER_END, USER_MIN};
 
+#[cfg(target_arch = "aarch64")]
 use crate::object::{Error, KResult};
 
+#[cfg(target_arch = "aarch64")]
 global_asm!(
     r#"
 .section .text
@@ -102,6 +108,7 @@ user_load_fault:
 "#
 );
 
+#[cfg(target_arch = "aarch64")]
 unsafe extern "C" {
     fn user_copy_from_asm(dst: *mut u8, src: *const u8, len: usize) -> u64;
     fn user_copy_to_asm(dst: *mut u8, src: *const u8, len: usize) -> u64;
@@ -111,16 +118,19 @@ unsafe extern "C" {
     static user_access_end: u8;
 }
 
+#[cfg(target_arch = "aarch64")]
 #[repr(C)]
 struct U32Result {
     value: u64,
     fault: u64,
 }
 
+#[cfg(target_arch = "aarch64")]
 fn addr_of(f: unsafe extern "C" fn()) -> usize {
     f as usize
 }
 
+#[cfg(target_arch = "aarch64")]
 unsafe extern "C" {
     fn user_copy_fault();
     fn user_load_fault();
@@ -128,6 +138,7 @@ unsafe extern "C" {
 
 /// If `pc` is inside a user-access routine, returns the address to resume at after an
 /// unrecoverable fault.
+#[cfg(target_arch = "aarch64")]
 pub fn fixup_target(pc: u64) -> Option<u64> {
     let start = &raw const user_access_start as u64;
     let end = &raw const user_access_end as u64;
@@ -143,25 +154,30 @@ pub fn fixup_target(pc: u64) -> Option<u64> {
 }
 
 /// True if `pc` is inside a user-access routine (faults there may touch user memory).
+#[cfg(target_arch = "aarch64")]
 pub fn in_user_access(pc: u64) -> bool {
     fixup_target(pc).is_some()
 }
 
 /// The kernel runs with PAN set (see the module docs); recorded once at boot by [`init`].
+#[cfg(target_arch = "aarch64")]
 static PAN: AtomicBool = AtomicBool::new(false);
 
 /// Records whether the boot code enabled PAN (it does whenever the CPU has it).
+#[cfg(target_arch = "aarch64")]
 pub fn init() {
     PAN.store(crate::arch::cpu::has_pan(), Ordering::Relaxed);
 }
 
 /// Is PAN enforced (kernel accesses to user memory outside these routines fault)?
+#[cfg(target_arch = "aarch64")]
 pub fn pan_enabled() -> bool {
     PAN.load(Ordering::Relaxed)
 }
 
 /// Validates that `[addr, addr+len)` lies in the user half. Zero-length ranges are always
 /// valid (and never dereferenced).
+#[cfg(target_arch = "aarch64")]
 pub fn check_range(addr: usize, len: usize) -> KResult<()> {
     if len == 0 {
         return Ok(());
@@ -173,6 +189,7 @@ pub fn check_range(addr: usize, len: usize) -> KResult<()> {
 }
 
 /// Copies `dst.len()` bytes from user address `src`.
+#[cfg(target_arch = "aarch64")]
 pub fn copy_from_user(dst: &mut [u8], src: usize) -> KResult<()> {
     // SAFETY: `dst` is a valid, writable kernel buffer of `dst.len()` bytes.
     unsafe { copy_from_user_raw(dst.as_mut_ptr(), dst.len(), src) }
@@ -182,6 +199,7 @@ pub fn copy_from_user(dst: &mut [u8], src: usize) -> KResult<()> {
 ///
 /// # Safety
 /// `dst` must be valid for writes of `len` bytes.
+#[cfg(target_arch = "aarch64")]
 unsafe fn copy_from_user_raw(dst: *mut u8, len: usize, src: usize) -> KResult<()> {
     check_range(src, len)?;
     if len == 0 {
@@ -196,6 +214,7 @@ unsafe fn copy_from_user_raw(dst: *mut u8, len: usize, src: usize) -> KResult<()
 }
 
 /// Copies `src` to user address `dst`.
+#[cfg(target_arch = "aarch64")]
 pub fn copy_to_user(dst: usize, src: &[u8]) -> KResult<()> {
     check_range(dst, src.len())?;
     if src.is_empty() {
@@ -255,24 +274,28 @@ unsafe impl Pod for vibe_abi::InputDeviceInfo {}
 unsafe impl Pod for vibe_abi::InputQueueInfo {}
 
 /// Byte view of a POD value.
+#[cfg(target_arch = "aarch64")]
 pub fn bytes_of<T: Pod>(v: &T) -> &[u8] {
     // SAFETY: `T: Pod` is plain data; the slice covers exactly the value.
     unsafe { core::slice::from_raw_parts(v as *const T as *const u8, size_of::<T>()) }
 }
 
 /// Byte view of a POD slice.
+#[cfg(target_arch = "aarch64")]
 pub fn slice_bytes<T: Pod>(v: &[T]) -> &[u8] {
     // SAFETY: as in `bytes_of`, for `v.len()` contiguous values.
     unsafe { core::slice::from_raw_parts(v.as_ptr() as *const u8, size_of_val(v)) }
 }
 
 /// Mutable byte view of a POD slice.
+#[cfg(target_arch = "aarch64")]
 pub fn slice_bytes_mut<T: Pod>(v: &mut [T]) -> &mut [u8] {
     // SAFETY: `T: Pod` accepts any bit pattern, so arbitrary bytes may be written.
     unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, size_of_val(v)) }
 }
 
 /// Reads a `T` from user memory (any alignment).
+#[cfg(target_arch = "aarch64")]
 pub fn read_user<T: Pod>(addr: usize) -> KResult<T> {
     let mut v = MaybeUninit::<T>::uninit();
     // SAFETY: `v` is writable for `size_of::<T>()` bytes; no reference to its (uninitialised)
@@ -283,11 +306,13 @@ pub fn read_user<T: Pod>(addr: usize) -> KResult<T> {
 }
 
 /// Writes a `T` to user memory (any alignment).
+#[cfg(target_arch = "aarch64")]
 pub fn write_user<T: Pod>(addr: usize, v: &T) -> KResult<()> {
     copy_to_user(addr, bytes_of(v))
 }
 
 /// Atomically loads an aligned user `u32` (futex word).
+#[cfg(target_arch = "aarch64")]
 pub fn load_user_u32(addr: usize) -> KResult<u32> {
     if !addr.is_multiple_of(4) {
         return Err(Error::INVALID);
@@ -303,6 +328,7 @@ pub fn load_user_u32(addr: usize) -> KResult<u32> {
 }
 
 /// Copies a user byte string of at most `max` bytes into a kernel vector.
+#[cfg(target_arch = "aarch64")]
 pub fn copy_vec_from_user(addr: usize, len: usize, max: usize) -> KResult<alloc::vec::Vec<u8>> {
     if len > max {
         return Err(Error::INVALID);
@@ -315,6 +341,7 @@ pub fn copy_vec_from_user(addr: usize, len: usize, max: usize) -> KResult<alloc:
     Ok(v)
 }
 
+#[cfg(target_arch = "aarch64")]
 crate::ktest!(
     fn pan_blocks_kernel_access_to_user_memory() {
         use crate::mm::{AddressSpace, MapFlags, PAGE_SIZE, VirtAddr, frame::PhysPages, vm};
@@ -348,3 +375,241 @@ crate::ktest!(
         assert_eq!(seen, 0x1234_5678);
     }
 );
+
+#[cfg(target_arch = "x86_64")]
+mod x86_64_impl {
+    use core::arch::{asm, global_asm};
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    use vibe_abi::limits::{USER_END, USER_MIN};
+
+    use crate::arch::x86_64::cpu;
+
+    const _: () = assert!(USER_END == 0x0000_8000_0000_0000);
+    const _: () = assert!(USER_END == crate::mm::layout::USER_END);
+
+    const CR4_SMAP: u64 = 1 << 21;
+    const CPUID_LEAF7_EBX_SMAP: u32 = 1 << 20;
+
+    const SMAP_UNINIT: u8 = 0;
+    const SMAP_DISABLED: u8 = 1;
+    const SMAP_ENABLED: u8 = 2;
+
+    static SMAP_STATE: AtomicU8 = AtomicU8::new(SMAP_UNINIT);
+
+    global_asm!(
+        r#"
+.section .text, "ax", @progbits
+.balign 16
+.global user_access_start
+user_access_start:
+
+// SysV ABI: rdi = dst, rsi = src, rdx = len -> rax = 0 (ok) / 1 (fault).
+.global user_copy_from_asm
+.global user_copy_to_asm
+user_copy_from_asm:
+user_copy_to_asm:
+    test    rdx, rdx
+    jz      2f
+    mov     rcx, rdx
+    cld
+    rep movsb
+2:  xor     eax, eax
+    ret
+
+.global user_access_end
+user_access_end:
+
+// Fault landing pad (outside the covered range; future #PF fixup redirects RIP here).
+.global user_copy_fault
+user_copy_fault:
+    mov     eax, 1
+    ret
+"#
+    );
+
+    unsafe extern "C" {
+        fn user_copy_from_asm(dst: *mut u8, src: *const u8, len: usize) -> u64;
+        fn user_copy_to_asm(dst: *mut u8, src: *const u8, len: usize) -> u64;
+        static user_access_start: u8;
+        static user_access_end: u8;
+        static user_copy_fault: u8;
+    }
+
+    /// Queries CPUID leaf 7 subleaf 0 `EBX[20]` for hardware SMAP support.
+    pub fn smap_supported() -> bool {
+        cpu::cpuid(0, 0).eax >= 7 && (cpu::cpuid(7, 0).ebx & CPUID_LEAF7_EBX_SMAP) != 0
+    }
+
+    /// Caches whether SMAP is supported by the CPU and enabled in `CR4.SMAP`.
+    pub fn init() {
+        let enabled = smap_supported() && (cpu::read_cr4() & CR4_SMAP) != 0;
+        let state = if enabled { SMAP_ENABLED } else { SMAP_DISABLED };
+        SMAP_STATE.store(state, Ordering::Release);
+    }
+
+    /// Returns true if `stac`/`clac` should bracket direct kernel accesses to user memory.
+    pub fn smap_enabled() -> bool {
+        match SMAP_STATE.load(Ordering::Acquire) {
+            SMAP_ENABLED => true,
+            SMAP_DISABLED => false,
+            _ => {
+                init();
+                SMAP_STATE.load(Ordering::Acquire) == SMAP_ENABLED
+            }
+        }
+    }
+
+    /// RAII guard bracketing user-memory accesses with `stac`/`clac` when SMAP is active.
+    ///
+    /// Omits `nomem` and `preserves_flags` so the compiler cannot reorder user loads/stores
+    /// outside the `RFLAGS.AC = 1` window.
+    struct SmapGuard {
+        active: bool,
+    }
+
+    impl SmapGuard {
+        #[inline(always)]
+        fn new() -> Self {
+            let active = smap_enabled();
+            if active {
+                // SAFETY: `smap_enabled()` checks both CPUID SMAP support and CR4.SMAP, so `stac`
+                // will not raise `#UD` and safely sets `RFLAGS.AC` for the scoped user copy.
+                unsafe {
+                    asm!("stac", options(nostack));
+                }
+            }
+            Self { active }
+        }
+    }
+
+    impl Drop for SmapGuard {
+        #[inline(always)]
+        fn drop(&mut self) {
+            if self.active {
+                // SAFETY: `self.active` guarantees SMAP is supported; `clac` clears `RFLAGS.AC`.
+                unsafe {
+                    asm!("clac", options(nostack));
+                }
+            }
+        }
+    }
+
+    /// If `rip` is inside the user-access assembly routines, returns the fault landing pad.
+    pub fn fixup_target(rip: u64) -> Option<u64> {
+        let start = &raw const user_access_start as u64;
+        let end = &raw const user_access_end as u64;
+        if (start..end).contains(&rip) {
+            Some(&raw const user_copy_fault as u64)
+        } else {
+            None
+        }
+    }
+
+    /// True if `rip` is inside a user-access routine.
+    pub fn in_user_access(rip: u64) -> bool {
+        fixup_target(rip).is_some()
+    }
+
+    /// Validates that `[addr, addr + len)` is non-null and strictly inside the canonical 48-bit
+    /// lower-half user address space (`0 < addr && addr.saturating_add(len) <= USER_END`).
+    pub fn check_range(addr: usize, len: usize) -> Result<(), &'static str> {
+        if addr == 0 {
+            return Err("null user pointer");
+        }
+        if addr >= USER_END {
+            return Err("user pointer outside canonical lower half");
+        }
+        let Some(end) = addr.checked_add(len) else {
+            return Err("user pointer range overflow");
+        };
+        if end > USER_END {
+            return Err("user pointer range exceeds USER_END");
+        }
+        Ok(())
+    }
+
+    /// Copies `dst.len()` bytes from validated canonical user address `src` into `dst`.
+    ///
+    /// Note: `#PF` exception-table fixup wiring in `arch::x86_64::idt` is deferred to Phase 4;
+    /// callers in Phase 3 must ensure `src..src + dst.len()` is mapped with `PTE_USER`.
+    pub fn copy_from_user(dst: &mut [u8], src: usize) -> Result<(), &'static str> {
+        check_range(src, dst.len())?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let _smap = SmapGuard::new();
+        // SAFETY: `dst` is writable for `dst.len()` bytes, `src..src+dst.len()` passed canonical
+        // lower-half bounds checks, and `SmapGuard` brackets the copy with `stac`/`clac` when
+        // SMAP is enabled.
+        match unsafe { user_copy_from_asm(dst.as_mut_ptr(), src as *const u8, dst.len()) } {
+            0 => Ok(()),
+            _ => Err("user memory fault"),
+        }
+    }
+
+    /// Copies `src` into validated canonical user address `dst`.
+    ///
+    /// Note: `#PF` exception-table fixup wiring in `arch::x86_64::idt` is deferred to Phase 4;
+    /// callers in Phase 3 must ensure `dst..dst + src.len()` is mapped writable with `PTE_USER`.
+    pub fn copy_to_user(dst: usize, src: &[u8]) -> Result<(), &'static str> {
+        check_range(dst, src.len())?;
+        if src.is_empty() {
+            return Ok(());
+        }
+        let _smap = SmapGuard::new();
+        // SAFETY: `src` is readable for `src.len()` bytes, `dst..dst+src.len()` passed canonical
+        // lower-half bounds checks, and `SmapGuard` brackets the copy with `stac`/`clac` when
+        // SMAP is enabled.
+        match unsafe { user_copy_to_asm(dst as *mut u8, src.as_ptr(), src.len()) } {
+            0 => Ok(()),
+            _ => Err("user memory fault"),
+        }
+    }
+
+    /// Phase 3 self-test validating canonical lower-half bounds checks and SMAP detection.
+    pub fn x86_64_self_test() -> Result<(), &'static str> {
+        init();
+
+        // Valid lower-half ranges.
+        check_range(USER_MIN, 4096)?;
+        check_range(1, 0)?;
+        check_range(USER_END - 1, 1)?;
+        check_range(USER_END - 16, 16)?;
+
+        // Reject null pointers.
+        if check_range(0, 0).is_ok() || check_range(0, 16).is_ok() {
+            return Err("null user pointer was accepted");
+        }
+
+        // Reject ranges crossing or starting at USER_END / non-canonical hole.
+        if check_range(USER_END - 1, 2).is_ok()
+            || check_range(USER_END, 1).is_ok()
+            || check_range(0x0000_8000_0000_0000, 16).is_ok()
+            || check_range(0xFFFF_7FFF_FFFF_F000, 16).is_ok()
+        {
+            return Err("non-canonical user pointer was accepted");
+        }
+
+        // Reject kernel upper-half addresses.
+        if check_range(0xFFFF_8000_0000_0000, 16).is_ok()
+            || check_range(0xFFFF_8880_0000_0000, 16).is_ok()
+            || check_range(0xFFFF_FFFF_8000_0000, 16).is_ok()
+        {
+            return Err("kernel upper-half pointer was accepted");
+        }
+
+        // Reject arithmetic overflow.
+        if check_range(USER_MIN, usize::MAX).is_ok()
+            || check_range(USER_END - 8, usize::MAX).is_ok()
+            || check_range(usize::MAX, 1).is_ok()
+        {
+            return Err("overflowing user range was accepted");
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub use x86_64_impl::*;

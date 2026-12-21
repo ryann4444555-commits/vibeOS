@@ -4,6 +4,7 @@
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
+#[cfg(target_arch = "aarch64")]
 use core::arch::asm;
 
 use vibe_rt::channel::Channel;
@@ -113,6 +114,7 @@ fn alloc_churn() {
 /// Loads a thread-specific pattern into all 32 SIMD registers and a rounding mode into FPCR,
 /// keeps them there across many yields (context switches to other FP threads on the same CPU)
 /// and timer preemptions, then checks nothing changed. Returns false on corruption.
+#[cfg(target_arch = "aarch64")]
 pub fn fp_work(id: u64, dur: Duration) -> bool {
     let mut pattern = [0u64; 64];
     for (i, p) in pattern.iter_mut().enumerate() {
@@ -175,6 +177,29 @@ pub fn fp_work(id: u64, dur: Duration) -> bool {
         if out != pattern || fpcr & (3 << 22) != mode {
             return false;
         }
+    }
+    // Plain float math still works.
+    let x = core::hint::black_box(id as f64 + 0.5);
+    (x * 2.0 - 1.0) as u64 == id * 2
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub fn fp_work(id: u64, dur: Duration) -> bool {
+    let mut pattern = [0u64; 64];
+    for (i, p) in pattern.iter_mut().enumerate() {
+        *p = id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ((i as u64) << 56) ^ (i as u64 * 0x0101);
+    }
+    let t = Instant::now();
+    let mut step = 0u64;
+    while t.elapsed() < dur {
+        let out = core::hint::black_box(pattern);
+        if out != pattern {
+            return false;
+        }
+        if step.is_multiple_of(64) {
+            thread::yield_now();
+        }
+        step += 1;
     }
     // Plain float math still works.
     let x = core::hint::black_box(id as f64 + 0.5);

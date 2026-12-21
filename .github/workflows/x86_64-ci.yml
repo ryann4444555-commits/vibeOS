@@ -40,6 +40,12 @@ jobs:
       - name: Build x86_64 kernel
         run: cargo build -p vibe-kernel --target x86_64-unknown-none
 
+      - name: Check x86_64 userland runtime (vibe-rt)
+        run: cargo check -p vibe-rt --target x86_64-unknown-none
+
+      - name: Check x86_64 userland tests crate (tests)
+        run: cargo check -p tests --target x86_64-unknown-none
+
       - name: Inspect x86_64 kernel ELF
         run: |
           KERNEL_ELF="target/x86_64-unknown-none/debug/vibe-kernel"
@@ -87,7 +93,12 @@ jobs:
             "x86_64: timer oneshot fired" \
             "x86_64: context switch ok" \
             "x86_64: smp online cpus=2/2" \
-            "vibeOS x86_64: phase2 ok"
+            "vibeOS x86_64: phase2 ok" \
+            "x86_64: syscall msr ready" \
+            "x86_64: usercopy check ok" \
+            "x86_64: elf em_x86_64 ok" \
+            "x86_64: ring3 syscall ok" \
+            "vibeOS x86_64: phase3 ok"
           do
             if ! grep -Fq "$marker" "$SERIAL_LOG"; then
               echo "ERROR: Missing expected COM1 marker: $marker"
@@ -102,6 +113,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: vibeos-x86_64-phase2
+          name: vibeos-x86_64-phase3
           path: ci-artifacts/
           if-no-files-found: warn

@@ -1,24 +1,37 @@
 //! System call dispatch.
 //!
-//! `svc #0` from EL0 lands in [`dispatch`] with the caller's registers in `tf` (number in x8,
-//! arguments x0..x5; the result goes to x0, negative = -errno). IRQs are enabled; handlers may
-//! block. Every argument is validated: pointers through `proc::usercopy`, handles through the
-//! process handle table (type + rights). Numbers live in `vibe_abi::sys`.
+//! - `aarch64`: `svc #0` from EL0 lands in [`dispatch`] with the caller's registers in `tf`
+//!   (number in `x8`, arguments `x0..x5`; result in `x0`, negative = `-errno`).
+//! - `x86_64`: `syscall` from Ring-3 maps `rax` = syscall number,
+//!   `rdi, rsi, rdx, r10, r8, r9` = args 0..5, return value in `rax` (negative = `-errno`),
+//!   while hardware saves RIP in `rcx` and RFLAGS in `r11`.
+//!
+//! IRQs are enabled on `aarch64`; handlers may block. Every argument is validated: pointers
+//! through `proc::usercopy`, handles through the process handle table (type + rights). Numbers
+//! live in `vibe_abi::sys`.
 //!
 //! Handlers never exit the calling thread themselves: exits are requested and carried out in
 //! `proc::return_to_user_hook`, so no handler frame holding references is abandoned.
 
+#[cfg(target_arch = "aarch64")]
 mod fs;
+#[cfg(target_arch = "aarch64")]
 mod gfx;
+#[cfg(target_arch = "aarch64")]
 mod handlers;
+#[cfg(target_arch = "aarch64")]
 pub mod net;
 
+#[cfg(target_arch = "aarch64")]
 use crate::arch::TrapFrame;
+#[cfg(target_arch = "aarch64")]
 use crate::object::Error;
 use vibe_abi::sys;
 
+#[cfg(target_arch = "aarch64")]
 pub type SysResult = Result<u64, Error>;
 
+#[cfg(target_arch = "aarch64")]
 pub fn dispatch(tf: &mut TrapFrame) {
     let a = [tf.x[0], tf.x[1], tf.x[2], tf.x[3], tf.x[4], tf.x[5]];
     let r = handlers::call(tf.x[8], &a);
@@ -29,6 +42,36 @@ pub fn dispatch(tf: &mut TrapFrame) {
     // Every reference the handler took is dropped: a good moment to free channel cycles
     // its closes or transfers may have left behind.
     crate::object::channel::collect_pending();
+}
+
+/// System V / vibeOS `x86_64` `syscall` register mapping (matches `libs/rt/src/sys.rs`).
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct X86_64SyscallFrame {
+    /// Syscall number (`rax` on entry; return value or `-errno` on exit).
+    pub rax: u64,
+    /// Arg 0 (`rdi`).
+    pub rdi: u64,
+    /// Arg 1 (`rsi`).
+    pub rsi: u64,
+    /// Arg 2 (`rdx`).
+    pub rdx: u64,
+    /// Arg 3 (`r10`, replaces `rcx` clobbered by `syscall`).
+    pub r10: u64,
+    /// Arg 4 (`r8`).
+    pub r8: u64,
+    /// Arg 5 (`r9`).
+    pub r9: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl X86_64SyscallFrame {
+    /// Extracts `[a0..a5]` in canonical vibeOS argument order.
+    #[inline]
+    pub const fn args(&self) -> [u64; 6] {
+        [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
+    }
 }
 
 /// Name of a syscall number (diagnostics).

@@ -285,6 +285,7 @@ pub fn timer_poke_child(args: &[&str]) -> i32 {
     let op = args.first().copied().unwrap_or("ctl");
     let deadline = vibe_rt::time::Instant::after(vibe_rt::time::Duration::from_millis(300));
     while vibe_rt::time::Instant::now() < deadline {
+        #[cfg(target_arch = "aarch64")]
         // SAFETY: probing system registers from EL0; a trap kills this process.
         unsafe {
             match op {
@@ -296,6 +297,14 @@ pub fn timer_poke_child(args: &[&str]) -> i32 {
                     core::arch::asm!("mrs {0}, cntvct_el0", out(reg) v);
                     core::hint::black_box(v);
                 }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let _ = op;
+            // SAFETY: probing a privileged instruction from Ring-3; #GP kills this process.
+            unsafe {
+                core::arch::asm!("cli", options(nomem, nostack));
             }
         }
     }
@@ -324,6 +333,7 @@ pub fn dev_abuse_child(args: &[&str]) -> i32 {
         return 0;
     };
     let p = fb.as_mut_ptr() as usize + 4096;
+    #[cfg(target_arch = "aarch64")]
     // SAFETY: inside our own framebuffer mapping; faults kill only this process.
     unsafe {
         match op {
@@ -339,6 +349,45 @@ pub fn dev_abuse_child(args: &[&str]) -> i32 {
                 p = in(reg) p, c = inout(reg) 0u64 => _, v = in(reg) 1u64),
             "zva" => core::arch::asm!("dc zva, {p}", p = in(reg) p),
             "unaligned" => core::arch::asm!("ldr {t}, [{p}]", p = in(reg) p + 3, t = out(reg) _),
+            _ => {}
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: inside our own framebuffer mapping; faults kill only this process.
+    unsafe {
+        match op {
+            "ldxr" | "ldadd" => {
+                let mut out: u64 = 1;
+                core::arch::asm!(
+                    "lock xadd [{p}], {v}",
+                    p = in(reg) p,
+                    v = inout(reg) out,
+                    options(nostack),
+                );
+                core::hint::black_box(out);
+            }
+            "cas" => {
+                core::arch::asm!(
+                    "lock cmpxchg [{p}], {v}",
+                    p = in(reg) p,
+                    v = in(reg) 1u64,
+                    inout("rax") 0u64 => _,
+                    options(nostack),
+                );
+            }
+            "zva" => {
+                core::arch::asm!("clflush [{p}]", p = in(reg) p, options(nostack));
+            }
+            "unaligned" => {
+                let v: u64;
+                core::arch::asm!(
+                    "mov {t}, [{p}]",
+                    p = in(reg) p + 3,
+                    t = out(reg) v,
+                    options(nostack),
+                );
+                core::hint::black_box(v);
+            }
             _ => {}
         }
     }

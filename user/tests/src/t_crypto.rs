@@ -531,6 +531,7 @@ fn random_syscall() {
 
 /// No secret survives in dead stack after signing, an X25519 agreement, or keying AES-GCM in
 /// place and sealing/opening with it, on the target's own code generation (the host test `tests/stack_residue.rs`, here on aarch64-unknown-none).
+#[cfg(target_arch = "aarch64")]
 fn stack_residue() {
     use vibe_crypto::testing::{copy_dead_stack, paint_stack};
     const REGION: usize = 64 * 1024;
@@ -664,6 +665,11 @@ fn stack_residue() {
     }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
+fn stack_residue() {
+    println!("  stack_residue: skipped (copy_dead_stack is aarch64-only)");
+}
+
 /// The erasure layers the residue checks cannot tell apart (each hides the others' removal),
 /// counted through the `testing` probes on the target's own code generation: the AES key
 /// schedule's temporaries and the GCM tag's pre-image are zero after their erasure, AES-GCM
@@ -726,12 +732,19 @@ fn erasure_layers() {
 /// `tests child:dit`: 0 if PSTATE.DIT is set in this (user) thread, 1 if clear. Without
 /// FEAT_DIT the read is an undefined instruction and the kernel kills the child.
 pub fn dit_child() -> i32 {
-    let v: u64;
-    // SAFETY: reads PSTATE.DIT (MRS s3_3_c4_c2_5, EL0-accessible with FEAT_DIT); no memory.
-    unsafe {
-        core::arch::asm!("mrs {0}, s3_3_c4_c2_5", out(reg) v, options(nomem, nostack));
+    #[cfg(target_arch = "aarch64")]
+    {
+        let v: u64;
+        // SAFETY: reads PSTATE.DIT (MRS s3_3_c4_c2_5, EL0-accessible with FEAT_DIT); no memory.
+        unsafe {
+            core::arch::asm!("mrs {0}, s3_3_c4_c2_5", out(reg) v, options(nomem, nostack));
+        }
+        i32::from(v & (1 << 24) == 0)
     }
-    i32::from(v & (1 << 24) == 0)
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        2
+    }
 }
 
 /// User threads run with data-independent timing on every CPU when the CPU has FEAT_DIT
