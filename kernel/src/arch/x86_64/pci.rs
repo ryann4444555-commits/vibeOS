@@ -57,7 +57,7 @@ const MAX_BUSES: usize = 256;
 // Single 4 KiB DMA page layout (zeroed by `mmu::alloc_frame()`):
 // - 0x000..0x100: VirtqDesc[16] (256 B, 16-byte aligned)
 // - 0x200..0x226: VirtqAvail    (38 B, 2-byte aligned)
-// - 0x400..0x486: VirtqUsed     (134 B, 4-byte aligned)
+// - 0x400..0x488: VirtqUsed     (136 B, 4-byte aligned; 2B tail padding)
 // - 0x800..0x818: Request header (GPU 24 B) / RNG output (16 B)
 // - 0x900..0xA98: Response buffer (GPU 408 B)
 const DMA_OFF_DESC: usize = 0x000;
@@ -139,7 +139,9 @@ const _: () = {
     assert!(size_of::<VirtqDesc>() == 16);
     assert!(size_of::<VirtqAvail>() == 38);
     assert!(size_of::<VirtqUsedElem>() == 8);
-    assert!(size_of::<VirtqUsed>() == 134);
+    assert!(size_of::<VirtqUsed>() == 136);
+    assert!(core::mem::offset_of!(VirtqUsed, ring) == 4);
+    assert!(core::mem::offset_of!(VirtqUsed, avail_event) == 132);
     assert!(size_of::<VirtioGpuCtrlHdr>() == 24);
     assert!(size_of::<VirtioGpuRect>() == 16);
     assert!(size_of::<VirtioGpuDisplayOne>() == 24);
