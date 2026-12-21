@@ -306,3 +306,54 @@ pub fn ioapic_write(reg: u8, val: u32) {
     }
     unlock_ioapic(flags);
 }
+
+/// Routes a legacy ISA IRQ line through the IOAPIC to `vector` on `dest_apic_id`, honoring
+/// ACPI MADT Interrupt Source Overrides (ISOs) for GSI remapping, polarity, and trigger mode.
+pub fn route_isa_irq(
+    isa_irq: u8,
+    vector: u8,
+    dest_apic_id: u8,
+    madt: &acpi::MadtInfo,
+) -> Result<(), &'static str> {
+    if !madt.has_ioapic || IOAPIC_VIRT.load(Ordering::Acquire) == 0 {
+        return Err("apic: IOAPIC not present or not mapped");
+    }
+
+    let mut gsi = isa_irq as u32;
+    let mut active_low = false;
+    let mut level_triggered = false;
+
+    for i in 0..madt.iso_count {
+        let iso = madt.isos[i];
+        if iso.bus_source == 0 && iso.irq_source == isa_irq {
+            gsi = iso.gsi;
+            active_low = (iso.flags & 0b11) == 0b11;
+            level_triggered = ((iso.flags >> 2) & 0b11) == 0b11;
+            break;
+        }
+    }
+
+    if gsi < madt.ioapic_gsi_base {
+        return Err("apic: ISO GSI below IOAPIC GSI base");
+    }
+    let pin = gsi - madt.ioapic_gsi_base;
+    let max_redir = (ioapic_read(0x01) >> 16) & 0xFF;
+    if pin > max_redir {
+        return Err("apic: GSI exceeds IOAPIC MAXREDIR");
+    }
+
+    let mut low = vector as u32; // Fixed delivery, physical dest, unmasked (bit 16 = 0).
+    if active_low {
+        low |= 1 << 13;
+    }
+    if level_triggered {
+        low |= 1 << 15;
+    }
+    let high = (dest_apic_id as u32) << 24;
+
+    let reg_low = (0x10 + pin * 2) as u8;
+    // Write destination (high dword) before unmasking (low dword).
+    ioapic_write(reg_low + 1, high);
+    ioapic_write(reg_low, low);
+    Ok(())
+}

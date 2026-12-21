@@ -20,6 +20,7 @@ const GATE_INTERRUPT: u8 = 0x8E; // Present=1, DPL=0, 64-bit interrupt gate.
 
 const IRQ_VEC_TIMER: u8 = 0x40;
 const IRQ_VEC_RESCHED: u8 = 0x41;
+const IRQ_VEC_UART: u8 = 0x44;
 const IRQ_VEC_SPURIOUS: u8 = 0xFF;
 
 /// Saved CPU register state passed to exception handlers. Layout matches `isr_common` below.
@@ -109,11 +110,12 @@ unsafe extern "C" {
     static isr_stub_table: [u64; EXCEPTION_STUB_COUNT];
     static irq_stub_timer: u8;
     static irq_stub_resched: u8;
+    static irq_stub_uart: u8;
     static irq_stub_spurious: u8;
 }
 
 /// Initializes and loads the IDT with handlers for exceptions 0..=31 and IRQ vectors
-/// `0x40` (timer), `0x41` (resched IPI), and `0xFF` (spurious).
+/// `0x40` (timer), `0x41` (resched IPI), `0x44` (COM1 RX), and `0xFF` (spurious).
 pub fn init() {
     if INITIALIZED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -141,6 +143,8 @@ pub fn init() {
             .set_handler(core::ptr::addr_of!(irq_stub_timer) as u64, 0);
         (*idt_ptr)[IRQ_VEC_RESCHED as usize]
             .set_handler(core::ptr::addr_of!(irq_stub_resched) as u64, 0);
+        (*idt_ptr)[IRQ_VEC_UART as usize]
+            .set_handler(core::ptr::addr_of!(irq_stub_uart) as u64, 0);
         (*idt_ptr)[IRQ_VEC_SPURIOUS as usize]
             .set_handler(core::ptr::addr_of!(irq_stub_spurious) as u64, 0);
     }
@@ -445,6 +449,8 @@ irq_common:
 irq_stub_timer:    pushq $0x40; jmp irq_common
 .global irq_stub_resched
 irq_stub_resched:  pushq $0x41; jmp irq_common
+.global irq_stub_uart
+irq_stub_uart:     pushq $0x44; jmp irq_common
 .global irq_stub_spurious
 irq_stub_spurious: pushq $0xFF; jmp irq_common
 "#,

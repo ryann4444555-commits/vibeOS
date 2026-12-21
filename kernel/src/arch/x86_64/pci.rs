@@ -1,15 +1,16 @@
-//! x86_64 PCI configuration-space discovery and modern VirtIO-PCI probe.
+//! x86_64 PCI configuration-space discovery and modern VirtIO 1.0 split-virtqueue transactions.
 //!
 //! Uses ACPI `MCFG` ECAM (mapped uncacheable per active bus via `mmu::map_mmio_uc`) when
 //! available, with automatic fallback to legacy Type-1 configuration ports `0xCF8`/`0xCFC`.
 //! Discovers VirtIO-PCI devices (`vendor == 0x1AF4`), walks capability `0x09` for
-//! `COMMON_CFG`/`NOTIFY_CFG`/`ISR_CFG`/`DEVICE_CFG`, safely probes `COMMON_CFG` (reset ->
-//! `ACKNOWLEDGE | DRIVER` -> read `num_queues` & features -> reset), and leaves each device
-//! reset cleanly.
+//! `COMMON_CFG`/`NOTIFY_CFG`/`ISR_CFG`/`DEVICE_CFG`, and runs real DMA split-virtqueue
+//! transactions on `virtio-rng-pci` (entropy read) and `virtio-gpu-pci` (`GET_DISPLAY_INFO`).
 
 use core::arch::asm;
+use core::cell::UnsafeCell;
+use core::mem::size_of;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use super::{acpi, cpu, mmu, uart16550};
 
@@ -34,15 +35,119 @@ const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
 
 const VIRTIO_STATUS_ACK: u8 = 1;
 const VIRTIO_STATUS_DRIVER: u8 = 2;
+const VIRTIO_STATUS_DRIVER_OK: u8 = 4;
+const VIRTIO_STATUS_FEATURES_OK: u8 = 8;
+
+const VIRTIO_F_VERSION_1_HI: u32 = 1 << 0; // Bit 32 overall.
+const VIRTIO_MSI_NO_VECTOR: u16 = 0xFFFF;
+
+const VRING_DESC_F_NEXT: u16 = 1;
+const VRING_DESC_F_WRITE: u16 = 2;
+const MAX_QUEUE_SIZE: usize = 16;
+
+const VIRTIO_GPU_CMD_GET_DISPLAY_INFO: u32 = 0x0100;
+const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
+
 const VIRTIO_RESET_SPINS: usize = 2000;
+const VIRTIO_IO_SPINS: usize = 5_000_000;
 
 const ECAM_BUS_BYTES: usize = 32 * 8 * 4096; // 1 MiB per bus.
 const MAX_BUSES: usize = 256;
 
-static LEGACY_LOCK: AtomicBool = AtomicBool::new(false);
-static ECAM_BUS_VIRT: [AtomicU64; MAX_BUSES] = [const { AtomicU64::new(0) }; MAX_BUSES];
+// Single 4 KiB DMA page layout (zeroed by `mmu::alloc_frame()`):
+// - 0x000..0x100: VirtqDesc[16] (256 B, 16-byte aligned)
+// - 0x200..0x226: VirtqAvail    (38 B, 2-byte aligned)
+// - 0x400..0x486: VirtqUsed     (134 B, 4-byte aligned)
+// - 0x800..0x818: Request header (GPU 24 B) / RNG output (16 B)
+// - 0x900..0xA98: Response buffer (GPU 408 B)
+const DMA_OFF_DESC: usize = 0x000;
+const DMA_OFF_AVAIL: usize = 0x200;
+const DMA_OFF_USED: usize = 0x400;
+const DMA_OFF_REQ: usize = 0x800;
+const DMA_OFF_RESP: usize = 0x900;
 
-/// Summary returned by [`probe_and_log`].
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VirtqDesc {
+    addr: u64,
+    len: u32,
+    flags: u16,
+    next: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VirtqAvail {
+    flags: u16,
+    idx: u16,
+    ring: [u16; MAX_QUEUE_SIZE],
+    used_event: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VirtqUsedElem {
+    id: u32,
+    len: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VirtqUsed {
+    flags: u16,
+    idx: u16,
+    ring: [VirtqUsedElem; MAX_QUEUE_SIZE],
+    avail_event: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VirtioGpuCtrlHdr {
+    cmd_type: u32,
+    flags: u32,
+    fence_id: u64,
+    ctx_id: u32,
+    ring_idx: u8,
+    padding: [u8; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VirtioGpuRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VirtioGpuDisplayOne {
+    rect: VirtioGpuRect,
+    enabled: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VirtioGpuRespDisplayInfo {
+    hdr: VirtioGpuCtrlHdr,
+    pmodes: [VirtioGpuDisplayOne; 16],
+}
+
+const _: () = {
+    assert!(size_of::<VirtqDesc>() == 16);
+    assert!(size_of::<VirtqAvail>() == 38);
+    assert!(size_of::<VirtqUsedElem>() == 8);
+    assert!(size_of::<VirtqUsed>() == 134);
+    assert!(size_of::<VirtioGpuCtrlHdr>() == 24);
+    assert!(size_of::<VirtioGpuRect>() == 16);
+    assert!(size_of::<VirtioGpuDisplayOne>() == 24);
+    assert!(size_of::<VirtioGpuRespDisplayInfo>() == 408);
+    assert!(DMA_OFF_RESP + size_of::<VirtioGpuRespDisplayInfo>() <= 4096);
+};
+
+/// Summary returned by [`probe_and_log`] and cached by [`last_summary`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PciSummary {
     pub total_devs: usize,
@@ -50,6 +155,12 @@ pub struct PciSummary {
     pub virtio_rng: usize,
     pub virtio_gpu: usize,
     pub ecam: bool,
+    pub rng_ok: bool,
+    pub rng_bytes_len: usize,
+    pub rng_sample: [u8; 16],
+    pub gpu_ok: bool,
+    pub gpu_width: u32,
+    pub gpu_height: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -59,8 +170,61 @@ struct VirtioCaps {
     common_off: u32,
     common_len: u32,
     has_notify: bool,
+    notify_bar: u8,
+    notify_off: u32,
+    notify_len: u32,
+    notify_off_mul: u32,
     has_isr: bool,
     has_device: bool,
+}
+
+struct SummaryCell {
+    locked: AtomicBool,
+    value: UnsafeCell<Option<PciSummary>>,
+}
+
+// SAFETY: reads/writes are serialized by `locked` with local interrupts masked.
+unsafe impl Sync for SummaryCell {}
+
+static LEGACY_LOCK: AtomicBool = AtomicBool::new(false);
+static ECAM_BUS_VIRT: [AtomicU64; MAX_BUSES] = [const { AtomicU64::new(0) }; MAX_BUSES];
+static LAST_SUMMARY: SummaryCell = SummaryCell {
+    locked: AtomicBool::new(false),
+    value: UnsafeCell::new(None),
+};
+
+fn store_last_summary(summary: PciSummary) {
+    let flags = cpu::irq_save();
+    while LAST_SUMMARY
+        .locked
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        cpu::pause();
+    }
+    // SAFETY: `LAST_SUMMARY.locked` grants exclusive access with local interrupts masked.
+    unsafe {
+        *LAST_SUMMARY.value.get() = Some(summary);
+    }
+    LAST_SUMMARY.locked.store(false, Ordering::Release);
+    cpu::irq_restore(flags);
+}
+
+/// Returns the cached [`PciSummary`] produced by the most recent [`probe_and_log`] call.
+pub fn last_summary() -> Option<PciSummary> {
+    let flags = cpu::irq_save();
+    while LAST_SUMMARY
+        .locked
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        cpu::pause();
+    }
+    // SAFETY: `LAST_SUMMARY.locked` grants exclusive access with local interrupts masked.
+    let res = unsafe { *LAST_SUMMARY.value.get() };
+    LAST_SUMMARY.locked.store(false, Ordering::Release);
+    cpu::irq_restore(flags);
+    res
 }
 
 struct LegacyLockGuard {
@@ -127,13 +291,10 @@ impl PciConfig {
             mcfg,
             use_ecam: false,
         };
-        if mcfg.is_some() {
-            // Confirm bus 0 ECAM maps cleanly and host bridge 00:00.0 responds.
-            if cfg.map_ecam_bus(0).is_some() {
-                cfg.use_ecam = true;
-                if cfg.read_u16(0, 0, 0, 0x00) == 0xFFFF {
-                    cfg.use_ecam = false;
-                }
+        if mcfg.is_some() && cfg.map_ecam_bus(0).is_some() {
+            cfg.use_ecam = true;
+            if cfg.read_u16(0, 0, 0, 0x00) == 0xFFFF {
+                cfg.use_ecam = false;
             }
         }
         cfg
@@ -258,10 +419,10 @@ fn virtio_device_type(cfg: &PciConfig, bus: u8, dev: u8, func: u8, device_id: u1
             Some(subsys)
         } else {
             match device_id {
-                0x1000 => Some(1),  // net
-                0x1001 => Some(2),  // blk
-                0x1003 => Some(3),  // console
-                0x1005 => Some(4),  // rng
+                0x1000 => Some(1),
+                0x1001 => Some(2),
+                0x1003 => Some(3),
+                0x1005 => Some(4),
                 _ => None,
             }
         }
@@ -306,7 +467,13 @@ fn parse_virtio_caps(cfg: &PciConfig, bus: u8, dev: u8, func: u8) -> VirtioCaps 
                     out.common_off = cfg.read_u32(bus, dev, func, (ptr + 8) as u16);
                     out.common_len = cfg.read_u32(bus, dev, func, (ptr + 12) as u16);
                 }
-                VIRTIO_PCI_CAP_NOTIFY_CFG => out.has_notify = true,
+                VIRTIO_PCI_CAP_NOTIFY_CFG if cap_len >= 20 => {
+                    out.has_notify = true;
+                    out.notify_bar = cfg.read_u8(bus, dev, func, (ptr + 4) as u16);
+                    out.notify_off = cfg.read_u32(bus, dev, func, (ptr + 8) as u16);
+                    out.notify_len = cfg.read_u32(bus, dev, func, (ptr + 12) as u16);
+                    out.notify_off_mul = cfg.read_u32(bus, dev, func, (ptr + 16) as u16);
+                }
                 VIRTIO_PCI_CAP_ISR_CFG => out.has_isr = true,
                 VIRTIO_PCI_CAP_DEVICE_CFG => out.has_device = true,
                 _ => {}
@@ -320,6 +487,309 @@ fn parse_virtio_caps(cfg: &PciConfig, bus: u8, dev: u8, func: u8) -> VirtioCaps 
     out
 }
 
+unsafe fn reset_device(base: *mut u8) {
+    // SAFETY: caller ensures `base` maps `virtio_pci_common_cfg` (`status` at offset `0x14`).
+    unsafe {
+        let status_ptr = base.add(0x14);
+        write_volatile(status_ptr, 0);
+        for _ in 0..VIRTIO_RESET_SPINS {
+            if read_volatile(status_ptr) == 0 {
+                break;
+            }
+            cpu::pause();
+        }
+    }
+}
+
+unsafe fn write_u64_split(base: *mut u8, offset: usize, value: u64) {
+    // SAFETY: caller ensures `base + offset..+8` lies within mapped `virtio_pci_common_cfg`.
+    unsafe {
+        write_volatile(base.add(offset).cast::<u32>(), value as u32);
+        write_volatile(base.add(offset + 4).cast::<u32>(), (value >> 32) as u32);
+    }
+}
+
+/// Initializes a modern VirtIO 1.0 device and queue 0 in `dma_phys`, returning
+/// `(num_queues, feat_lo, feat_hi, notify_virt)` on success (leaving `DRIVER_OK` set).
+unsafe fn setup_modern_queue0(
+    common_base: *mut u8,
+    common_phys: u64,
+    notify_bar_phys: u64,
+    caps: &VirtioCaps,
+    dma_phys: u64,
+) -> Result<(u16, u32, u32, *mut u16), &'static str> {
+    // SAFETY: caller guarantees `common_base` maps at least 0x40 bytes of `virtio_pci_common_cfg`
+    // and `dma_phys` is an exclusively owned, zeroed 4 KiB physical RAM frame.
+    unsafe {
+        reset_device(common_base);
+
+        let status_ptr = common_base.add(0x14);
+        write_volatile(status_ptr, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
+
+        write_volatile(common_base.add(0x00).cast::<u32>(), 0);
+        let feat_lo = read_volatile(common_base.add(0x04).cast::<u32>());
+        write_volatile(common_base.add(0x00).cast::<u32>(), 1);
+        let feat_hi = read_volatile(common_base.add(0x04).cast::<u32>());
+
+        if (feat_hi & VIRTIO_F_VERSION_1_HI) == 0 {
+            reset_device(common_base);
+            return Err("device does not offer VIRTIO_F_VERSION_1");
+        }
+
+        // Negotiate VIRTIO_F_VERSION_1 only (minimal clean probe).
+        write_volatile(common_base.add(0x08).cast::<u32>(), 0);
+        write_volatile(common_base.add(0x0C).cast::<u32>(), 0);
+        write_volatile(common_base.add(0x08).cast::<u32>(), 1);
+        write_volatile(common_base.add(0x0C).cast::<u32>(), VIRTIO_F_VERSION_1_HI);
+
+        let feat_status = VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK;
+        write_volatile(status_ptr, feat_status);
+        if (read_volatile(status_ptr) & VIRTIO_STATUS_FEATURES_OK) == 0 {
+            reset_device(common_base);
+            return Err("device rejected FEATURES_OK");
+        }
+
+        write_volatile(common_base.add(0x10).cast::<u16>(), VIRTIO_MSI_NO_VECTOR);
+        let num_queues = read_volatile(common_base.add(0x12).cast::<u16>());
+        if num_queues == 0 {
+            reset_device(common_base);
+            return Err("device reported 0 queues");
+        }
+
+        write_volatile(common_base.add(0x16).cast::<u16>(), 0); // queue_select = 0
+        let hw_qsize = read_volatile(common_base.add(0x18).cast::<u16>());
+        if hw_qsize == 0 {
+            reset_device(common_base);
+            return Err("queue 0 size is 0");
+        }
+        let qsize = hw_qsize.min(MAX_QUEUE_SIZE as u16);
+        write_volatile(common_base.add(0x18).cast::<u16>(), qsize);
+        write_volatile(common_base.add(0x1A).cast::<u16>(), VIRTIO_MSI_NO_VECTOR);
+
+        write_u64_split(common_base, 0x20, dma_phys + DMA_OFF_DESC as u64);
+        write_u64_split(common_base, 0x28, dma_phys + DMA_OFF_AVAIL as u64);
+        write_u64_split(common_base, 0x30, dma_phys + DMA_OFF_USED as u64);
+
+        let notify_off_idx = read_volatile(common_base.add(0x1E).cast::<u16>()) as u64;
+        write_volatile(common_base.add(0x1C).cast::<u16>(), 1); // queue_enable = 1
+
+        let notify_rel = (caps.notify_off as u64)
+            .checked_add(notify_off_idx.saturating_mul(caps.notify_off_mul as u64))
+            .ok_or("notify offset overflow")?;
+        let notify_phys = notify_bar_phys
+            .checked_add(notify_rel)
+            .ok_or("notify physical address overflow")?;
+
+        let notify_virt = if notify_phys >= common_phys && notify_phys + 2 <= common_phys + 0x40 {
+            (common_base.add((notify_phys - common_phys) as usize)).cast::<u16>()
+        } else {
+            let mapped = mmu::map_mmio_uc(notify_phys, 4)
+                .map_err(|_| "failed to map NOTIFY_CFG MMIO")?;
+            mapped as *mut u16
+        };
+
+        // Per VirtIO 1.0 spec, DRIVER_OK MUST be set before notifying the queue.
+        write_volatile(status_ptr, feat_status | VIRTIO_STATUS_DRIVER_OK);
+
+        Ok((num_queues, feat_lo, feat_hi, notify_virt))
+    }
+}
+
+fn wait_used(used: *const VirtqUsed, last_idx: u16) -> Option<u32> {
+    for _ in 0..VIRTIO_IO_SPINS {
+        // SAFETY: `used` points to our DMA frame inside the direct map.
+        let idx = unsafe { read_volatile(&raw const (*used).idx) };
+        if idx != last_idx {
+            fence(Ordering::Acquire);
+            // SAFETY: device incremented `used.idx`, publishing `used.ring[0]`.
+            return Some(unsafe { read_volatile(&raw const (*used).ring[0].len) });
+        }
+        cpu::pause();
+    }
+    None
+}
+
+fn probe_virtio_rng_io(
+    common_base: *mut u8,
+    common_phys: u64,
+    notify_bar_phys: u64,
+    caps: &VirtioCaps,
+    summary: &mut PciSummary,
+) {
+    let Some(dma_phys) = mmu::alloc_frame() else {
+        uart16550::write_str("x86_64: virtio-rng dma alloc failed\n");
+        return;
+    };
+    let dma_virt = mmu::phys_to_virt(dma_phys) as *mut u8;
+
+    // SAFETY: `common_base` maps `COMMON_CFG` and `dma_phys` is a freshly zeroed 4 KiB frame.
+    let (num_queues, feat_lo, feat_hi, notify_virt) =
+        match unsafe { setup_modern_queue0(common_base, common_phys, notify_bar_phys, caps, dma_phys) }
+        {
+            Ok(v) => v,
+            Err(e) => {
+                uart16550::write_fmt(format_args!("x86_64: virtio-rng setup failed: {e}\n"));
+                return;
+            }
+        };
+
+    let desc = dma_virt.wrapping_add(DMA_OFF_DESC).cast::<VirtqDesc>();
+    let avail = dma_virt.wrapping_add(DMA_OFF_AVAIL).cast::<VirtqAvail>();
+    let used = dma_virt.wrapping_add(DMA_OFF_USED).cast::<VirtqUsed>();
+    let buf_phys = dma_phys + DMA_OFF_REQ as u64;
+    let buf_virt = dma_virt.wrapping_add(DMA_OFF_REQ);
+
+    // SAFETY: `desc`, `avail`, `used`, and `buf_virt` lie within the owned 4 KiB DMA page.
+    let used_len = unsafe {
+        write_volatile(
+            desc,
+            VirtqDesc {
+                addr: buf_phys,
+                len: 16,
+                flags: VRING_DESC_F_WRITE,
+                next: 0,
+            },
+        );
+        write_volatile(&raw mut (*avail).ring[0], 0);
+        fence(Ordering::Release);
+        write_volatile(&raw mut (*avail).idx, 1);
+        fence(Ordering::Release);
+        write_volatile(notify_virt, 0);
+        wait_used(used, 0)
+    };
+
+    if let Some(ulen) = used_len {
+        let count = (ulen as usize).min(16);
+        if count > 0 {
+            // SAFETY: device completed DMA into `buf_virt..buf_virt+count` (`count <= 16`).
+            unsafe {
+                core::ptr::copy_nonoverlapping(buf_virt, summary.rng_sample.as_mut_ptr(), count);
+            }
+            summary.rng_ok = true;
+            summary.rng_bytes_len = count;
+            uart16550::write_fmt(format_args!(
+                "x86_64: virtio-rng queues={num_queues} feat={feat_hi:#x}_{feat_lo:08x} entropy({count}B)="
+            ));
+            for &b in &summary.rng_sample[..count] {
+                uart16550::write_fmt(format_args!("{b:02x}"));
+            }
+            uart16550::write_str("\n");
+        }
+    } else {
+        uart16550::write_str("x86_64: virtio-rng DMA timed out\n");
+    }
+
+    // SAFETY: `common_base` maps `COMMON_CFG`; reset leaves device clean.
+    unsafe { reset_device(common_base) };
+}
+
+fn probe_virtio_gpu_io(
+    common_base: *mut u8,
+    common_phys: u64,
+    notify_bar_phys: u64,
+    caps: &VirtioCaps,
+    summary: &mut PciSummary,
+) {
+    let Some(dma_phys) = mmu::alloc_frame() else {
+        uart16550::write_str("x86_64: virtio-gpu dma alloc failed\n");
+        return;
+    };
+    let dma_virt = mmu::phys_to_virt(dma_phys) as *mut u8;
+
+    // SAFETY: `common_base` maps `COMMON_CFG` and `dma_phys` is a freshly zeroed 4 KiB frame.
+    let (num_queues, feat_lo, feat_hi, notify_virt) =
+        match unsafe { setup_modern_queue0(common_base, common_phys, notify_bar_phys, caps, dma_phys) }
+        {
+            Ok(v) => v,
+            Err(e) => {
+                uart16550::write_fmt(format_args!("x86_64: virtio-gpu setup failed: {e}\n"));
+                return;
+            }
+        };
+
+    let desc = dma_virt.wrapping_add(DMA_OFF_DESC).cast::<VirtqDesc>();
+    let avail = dma_virt.wrapping_add(DMA_OFF_AVAIL).cast::<VirtqAvail>();
+    let used = dma_virt.wrapping_add(DMA_OFF_USED).cast::<VirtqUsed>();
+    let req_phys = dma_phys + DMA_OFF_REQ as u64;
+    let req_virt = dma_virt.wrapping_add(DMA_OFF_REQ).cast::<VirtioGpuCtrlHdr>();
+    let resp_phys = dma_phys + DMA_OFF_RESP as u64;
+    let resp_virt = dma_virt
+        .wrapping_add(DMA_OFF_RESP)
+        .cast::<VirtioGpuRespDisplayInfo>();
+
+    // SAFETY: all structs fit inside the owned 4 KiB DMA page (checked by const asserts).
+    let used_len = unsafe {
+        write_volatile(
+            req_virt,
+            VirtioGpuCtrlHdr {
+                cmd_type: VIRTIO_GPU_CMD_GET_DISPLAY_INFO,
+                flags: 0,
+                fence_id: 0,
+                ctx_id: 0,
+                ring_idx: 0,
+                padding: [0; 3],
+            },
+        );
+        write_volatile(
+            desc.add(0),
+            VirtqDesc {
+                addr: req_phys,
+                len: size_of::<VirtioGpuCtrlHdr>() as u32,
+                flags: VRING_DESC_F_NEXT,
+                next: 1,
+            },
+        );
+        write_volatile(
+            desc.add(1),
+            VirtqDesc {
+                addr: resp_phys,
+                len: size_of::<VirtioGpuRespDisplayInfo>() as u32,
+                flags: VRING_DESC_F_WRITE,
+                next: 0,
+            },
+        );
+        write_volatile(&raw mut (*avail).ring[0], 0);
+        fence(Ordering::Release);
+        write_volatile(&raw mut (*avail).idx, 1);
+        fence(Ordering::Release);
+        write_volatile(notify_virt, 0);
+        wait_used(used, 0)
+    };
+
+    if let Some(ulen) = used_len {
+        if ulen as usize >= size_of::<VirtioGpuCtrlHdr>() {
+            // SAFETY: device completed DMA into `resp_virt` (408 bytes inside DMA frame).
+            let resp = unsafe { read_volatile(resp_virt) };
+            if resp.hdr.cmd_type == VIRTIO_GPU_RESP_OK_DISPLAY_INFO {
+                let mut picked = resp.pmodes[0];
+                for p in &resp.pmodes {
+                    if p.enabled != 0 && p.rect.width > 0 && p.rect.height > 0 {
+                        picked = *p;
+                        break;
+                    }
+                }
+                summary.gpu_ok = true;
+                summary.gpu_width = picked.rect.width;
+                summary.gpu_height = picked.rect.height;
+                uart16550::write_fmt(format_args!(
+                    "x86_64: virtio-gpu queues={num_queues} feat={feat_hi:#x}_{feat_lo:08x} display={}x{} (enabled={})\n",
+                    picked.rect.width, picked.rect.height, picked.enabled
+                ));
+            } else {
+                uart16550::write_fmt(format_args!(
+                    "x86_64: virtio-gpu unexpected resp type={:#x}\n",
+                    resp.hdr.cmd_type
+                ));
+            }
+        }
+    } else {
+        uart16550::write_str("x86_64: virtio-gpu DMA timed out\n");
+    }
+
+    // SAFETY: `common_base` maps `COMMON_CFG`; reset leaves device clean.
+    unsafe { reset_device(common_base) };
+}
+
 fn probe_virtio_common(
     cfg: &PciConfig,
     bus: u8,
@@ -327,8 +797,9 @@ fn probe_virtio_common(
     func: u8,
     vtype: u16,
     caps: &VirtioCaps,
+    summary: &mut PciSummary,
 ) {
-    if !caps.has_common || caps.common_len < 0x16 {
+    if !caps.has_common || caps.common_len < 0x38 {
         uart16550::write_fmt(format_args!(
             "x86_64: pci {bus:02x}:{dev:02x}.{func} virtio-{} (no modern COMMON_CFG)\n",
             virtio_type_name(vtype)
@@ -349,7 +820,6 @@ fn probe_virtio_common(
         return;
     };
 
-    // Enable memory decoding + bus mastering before accessing the mapped BAR.
     let cmd = cfg.read_u16(bus, dev, func, PCI_CMD_OFFSET);
     cfg.write_u16(
         bus,
@@ -366,35 +836,34 @@ fn probe_virtio_common(
         ));
         return;
     };
+    let common_base = common_virt as *mut u8;
 
-    let base = common_virt as *mut u8;
-    // SAFETY: `common_virt` maps the 64-byte modern `virtio_pci_common_cfg` region as UC MMIO.
-    // Offsets per VirtIO 1.2 spec 4.1.4.3: 0x00 feat_sel, 0x04 feat, 0x12 num_queues, 0x14 status.
+    let notify_bar_phys = if caps.has_notify {
+        cfg.read_bar_mmio(bus, dev, func, caps.notify_bar)
+    } else {
+        None
+    };
+
+    if vtype == 4 && let Some(nbar) = notify_bar_phys {
+        probe_virtio_rng_io(common_base, common_phys, nbar, caps, summary);
+        return;
+    }
+    if vtype == 16 && let Some(nbar) = notify_bar_phys {
+        probe_virtio_gpu_io(common_base, common_phys, nbar, caps, summary);
+        return;
+    }
+
+    // Fallback metadata probe for other VirtIO device classes.
+    // SAFETY: `common_base` maps `COMMON_CFG` (0x40 bytes).
     let (num_queues, feat_lo, feat_hi) = unsafe {
-        let status_ptr = base.add(0x14);
-        write_volatile(status_ptr, 0);
-        for _ in 0..VIRTIO_RESET_SPINS {
-            if read_volatile(status_ptr) == 0 {
-                break;
-            }
-            cpu::pause();
-        }
-
-        write_volatile(status_ptr, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
-        write_volatile(base.add(0x00).cast::<u32>(), 0);
-        let flo = read_volatile(base.add(0x04).cast::<u32>());
-        write_volatile(base.add(0x00).cast::<u32>(), 1);
-        let fhi = read_volatile(base.add(0x04).cast::<u32>());
-        let nq = read_volatile(base.add(0x12).cast::<u16>());
-
-        // Cleanly reset the device so later drivers start from a fresh state.
-        write_volatile(status_ptr, 0);
-        for _ in 0..VIRTIO_RESET_SPINS {
-            if read_volatile(status_ptr) == 0 {
-                break;
-            }
-            cpu::pause();
-        }
+        reset_device(common_base);
+        write_volatile(common_base.add(0x14), VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
+        write_volatile(common_base.add(0x00).cast::<u32>(), 0);
+        let flo = read_volatile(common_base.add(0x04).cast::<u32>());
+        write_volatile(common_base.add(0x00).cast::<u32>(), 1);
+        let fhi = read_volatile(common_base.add(0x04).cast::<u32>());
+        let nq = read_volatile(common_base.add(0x12).cast::<u16>());
+        reset_device(common_base);
         (nq, flo, fhi)
     };
 
@@ -408,16 +877,14 @@ fn probe_virtio_common(
     ));
 }
 
-/// Enumerates PCI buses (using ACPI `MCFG` ECAM when available, falling back to legacy ports
-/// `0xCF8`/`0xCFC`), safely probes modern VirtIO-PCI devices, and logs discoveries to COM1.
+/// Enumerates PCI buses (ACPI `MCFG` ECAM with legacy `0xCF8`/`0xCFC` fallback), executes real
+/// VirtIO 1.0 split-virtqueue transactions on `virtio-rng-pci` and `virtio-gpu-pci`, caches the
+/// result for [`last_summary`], and logs discoveries to COM1.
 pub fn probe_and_log(rsdp_phys: u64) -> Result<PciSummary, &'static str> {
     let cfg = PciConfig::new(rsdp_phys);
     let mut summary = PciSummary {
-        total_devs: 0,
-        virtio_devs: 0,
-        virtio_rng: 0,
-        virtio_gpu: 0,
         ecam: cfg.use_ecam,
+        ..PciSummary::default()
     };
 
     let mut visited = [false; MAX_BUSES];
@@ -455,7 +922,6 @@ pub fn probe_and_log(rsdp_phys: u64) -> Result<PciSummary, &'static str> {
                 let class_code = cfg.read_u8(bus, dev, func, 0x0B);
                 let hdr_type = cfg.read_u8(bus, dev, func, 0x0E) & 0x7F;
 
-                // Follow PCI-to-PCI bridges (class 0x06, subclass 0x04, header type 1).
                 if class_code == 0x06 && subclass == 0x04 && hdr_type == 1 {
                     let sec_bus = cfg.read_u8(bus, dev, func, 0x19);
                     if !visited[sec_bus as usize] && q_tail < MAX_BUSES {
@@ -474,7 +940,7 @@ pub fn probe_and_log(rsdp_phys: u64) -> Result<PciSummary, &'static str> {
                             summary.virtio_gpu += 1;
                         }
                         let caps = parse_virtio_caps(&cfg, bus, dev, func);
-                        probe_virtio_common(&cfg, bus, dev, func, vtype, &caps);
+                        probe_virtio_common(&cfg, bus, dev, func, vtype, &caps, &mut summary);
                     }
                 }
             }
@@ -482,9 +948,16 @@ pub fn probe_and_log(rsdp_phys: u64) -> Result<PciSummary, &'static str> {
     }
 
     uart16550::write_fmt(format_args!(
-        "x86_64: pci scan ecam={} total={} virtio={} (rng={} gpu={})\n",
-        summary.ecam, summary.total_devs, summary.virtio_devs, summary.virtio_rng, summary.virtio_gpu
+        "x86_64: pci scan ecam={} total={} virtio={} (rng={} gpu={} rng_ok={} gpu_ok={})\n",
+        summary.ecam,
+        summary.total_devs,
+        summary.virtio_devs,
+        summary.virtio_rng,
+        summary.virtio_gpu,
+        summary.rng_ok,
+        summary.gpu_ok
     ));
 
+    store_last_summary(summary);
     Ok(summary)
 }

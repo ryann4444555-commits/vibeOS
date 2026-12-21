@@ -49,6 +49,48 @@ jobs:
       - name: Check x86_64 userland apps (init, sh, compositor, about, settings)
         run: cargo check -p init -p sh -p compositor -p about -p settings --target x86_64-unknown-none
 
+      - name: Build & inspect linked x86_64 userland ELFs (true, false)
+        run: |
+          RUSTFLAGS="-C code-model=small -C relocation-model=static -C link-arg=-T$PWD/user/linker-x86_64.ld -C link-arg=-zmax-page-size=4096 -C link-arg=-zcommon-page-size=4096 -C link-arg=-zseparate-loadable-segments -C force-unwind-tables=no" \
+            cargo build --release -p true -p false --target x86_64-unknown-none
+
+          mkdir -p ci-artifacts
+          for bin in true false; do
+            ELF="target/x86_64-unknown-none/release/$bin"
+            ls -lh "$ELF"
+            cp "$ELF" "ci-artifacts/$bin-x86_64.elf"
+            if command -v readelf >/dev/null 2>&1; then
+              echo "=== readelf $bin ==="
+              readelf -W -h -l "$ELF"
+            fi
+            python3 - "$ELF" <<'PY'
+          import struct, sys
+          path = sys.argv[1]
+          data = open(path, "rb").read()
+          assert len(data) >= 64 and data[:4] == b"\x7fELF", f"{path}: not ELF"
+          ei_class, ei_data = data[4], data[5]
+          assert ei_class == 2, f"{path}: expected ELF64, got class={ei_class}"
+          assert ei_data == 1, f"{path}: expected little-endian, got data={ei_data}"
+          e_type, e_machine = struct.unpack_from("<HH", data, 16)
+          assert e_type == 2, f"{path}: expected ET_EXEC (2), got {e_type}"
+          assert e_machine == 62, f"{path}: expected EM_X86_64 (62), got {e_machine}"
+          e_entry, e_phoff = struct.unpack_from("<QQ", data, 24)
+          e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+          USER_END = 0x0000_8000_0000_0000
+          assert 0 < e_entry < USER_END, f"{path}: invalid entry {e_entry:#x}"
+          loads = 0
+          for i in range(e_phnum):
+              off = e_phoff + i * e_phentsize
+              p_type, p_flags, _p_off, p_vaddr, _p_paddr, p_filesz, p_memsz, _p_align = struct.unpack_from("<IIQQQQQQ", data, off)
+              if p_type == 1:  # PT_LOAD
+                  loads += 1
+                  assert not ((p_flags & 2) and (p_flags & 1)), f"{path}: PT_LOAD[{i}] violates W^X (flags={p_flags:#x})"
+                  assert p_vaddr + p_memsz <= USER_END, f"{path}: PT_LOAD[{i}] outside lower half ({p_vaddr:#x}+{p_memsz:#x})"
+          assert loads > 0, f"{path}: no PT_LOAD segments"
+          print(f"OK: {path} ELF64 EXEC EM_X86_64 entry={e_entry:#x} loads={loads} W^X=strict")
+          PY
+          done
+
       - name: Inspect x86_64 kernel ELF
         run: |
           KERNEL_ELF="target/x86_64-unknown-none/debug/vibe-kernel"
@@ -65,7 +107,7 @@ jobs:
           cp "$KERNEL_ELF" ci-artifacts/vibe-kernel-x86_64.elf
 
           set +e
-          timeout 25 qemu-system-x86_64 \
+          (sleep 4; printf 'help\r'; sleep 2; printf 'info\r'; sleep 8) | timeout 14 qemu-system-x86_64 \
             -machine q35 \
             -cpu qemu64 \
             -m 128M \
@@ -109,7 +151,13 @@ jobs:
             "x86_64: elf64 ring3 exec ok" \
             "x86_64: pci scan ok" \
             "x86_64: virtio-pci probe ok" \
-            "vibeOS x86_64: phase4 ok"
+            "vibeOS x86_64: phase4 ok" \
+            "x86_64: uart rx irq ready" \
+            "x86_64: virtio-rng entropy ok" \
+            "x86_64: virtio-gpu display_info ok" \
+            "vibeOS x86_64: phase5 ok" \
+            "vibeOS> " \
+            "commands: help info cpus mem pci rng gpu halt"
           do
             if ! grep -Fq "$marker" "$SERIAL_LOG"; then
               echo "ERROR: Missing expected COM1 marker: $marker"
@@ -120,10 +168,10 @@ jobs:
             exit 1
           fi
 
-      - name: Upload x86_64 kernel ELF and serial log
+      - name: Upload x86_64 kernel ELF, userland ELFs, and serial log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: vibeos-x86_64-phase4
+          name: vibeos-x86_64-phase5
           path: ci-artifacts/
           if-no-files-found: warn

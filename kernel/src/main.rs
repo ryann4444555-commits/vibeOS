@@ -156,13 +156,124 @@ fn read_cpu_brand(buf: &mut [u8; 48]) -> Option<&str> {
     core::str::from_utf8(&buf[..end]).ok().map(str::trim)
 }
 
+#[cfg(target_arch = "x86_64")]
+fn write_hex_bytes(bytes: &[u8]) {
+    use arch::x86_64::uart16550;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in bytes {
+        uart16550::write_byte(HEX[(b >> 4) as usize]);
+        uart16550::write_byte(HEX[(b & 0x0F) as usize]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn x86_64_serial_shell(cpu_brand: &str, total_ram_mib: u64) -> ! {
+    use arch::x86_64::{cpu, mmu, pci, smp, uart16550};
+
+    uart16550::write_str("x86_64: entering interactive shell\n");
+    uart16550::write_str("vibeOS> ");
+
+    let mut line = [0u8; 64];
+    let mut len = 0usize;
+    let mut last_was_cr = false;
+
+    loop {
+        let b = uart16550::read_byte_irq_wait();
+        if b == b'\n' && last_was_cr {
+            last_was_cr = false;
+            continue;
+        }
+        last_was_cr = b == b'\r';
+
+        match b {
+            b'\r' | b'\n' => {
+                uart16550::write_str("\n");
+                let cmd = line[..len].trim_ascii();
+                match cmd {
+                    b"" => {}
+                    b"help" => {
+                        uart16550::write_str("commands: help info cpus mem pci rng gpu halt\n");
+                    }
+                    b"info" => {
+                        uart16550::write_fmt(format_args!(
+                            "vibeOS x86_64 phase5 arch=x86_64 cpu=\"{cpu_brand}\"\n"
+                        ));
+                    }
+                    b"cpus" => {
+                        uart16550::write_fmt(format_args!(
+                            "cpus: online={} ring3_ready={}\n",
+                            smp::online_cpus(),
+                            smp::ring3_ready_cpus()
+                        ));
+                    }
+                    b"mem" => {
+                        let free_frames = mmu::free_frames_approx();
+                        uart16550::write_fmt(format_args!(
+                            "mem: total_ram={total_ram_mib} MiB free_frames={free_frames} ({} KiB)\n",
+                            free_frames.saturating_mul(4)
+                        ));
+                    }
+                    b"pci" => match pci::last_summary() {
+                        Some(s) => uart16550::write_fmt(format_args!(
+                            "pci: total={} virtio={} rng={} gpu={} ecam={}\n",
+                            s.total_devs, s.virtio_devs, s.virtio_rng, s.virtio_gpu, s.ecam
+                        )),
+                        None => uart16550::write_str("pci: no summary\n"),
+                    },
+                    b"rng" => match pci::last_summary() {
+                        Some(s) if s.rng_ok && s.rng_bytes_len > 0 => {
+                            let n = s.rng_bytes_len.min(s.rng_sample.len());
+                            uart16550::write_fmt(format_args!("rng: {n} bytes "));
+                            write_hex_bytes(&s.rng_sample[..n]);
+                            uart16550::write_str("\n");
+                        }
+                        _ => uart16550::write_str("rng: unavailable\n"),
+                    },
+                    b"gpu" => match pci::last_summary() {
+                        Some(s) if s.gpu_ok => {
+                            uart16550::write_fmt(format_args!(
+                                "gpu: {}x{}\n",
+                                s.gpu_width, s.gpu_height
+                            ));
+                        }
+                        _ => uart16550::write_str("gpu: unavailable\n"),
+                    },
+                    b"halt" => {
+                        uart16550::write_str("x86_64: halting\n");
+                        cpu::hlt_forever()
+                    }
+                    _ => {
+                        uart16550::write_str("unknown command (try help)\n");
+                    }
+                }
+                len = 0;
+                uart16550::write_str("vibeOS> ");
+            }
+            0x08 | 0x7F => {
+                if len > 0 {
+                    len -= 1;
+                    uart16550::write_str("\x08 \x08");
+                }
+            }
+            0x20..=0x7E => {
+                if len < line.len() {
+                    line[len] = b;
+                    len += 1;
+                    uart16550::write_byte(b);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Rust entry point on the boot CPU for `x86_64` (Phase 2 bring-up and self-tests).
 #[cfg(target_arch = "x86_64")]
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain_x86_64(boot_info_phys: u64) -> ! {
     use arch::x86_64::{
-        acpi, apic, context, cpu, fpu, mmu, pci, percpu, pvh, smp, syscall as arch_syscall, timer,
-        uart16550,
+        acpi, apic, context, cpu, fpu, idt, mmu, pci, percpu, pvh, smp, syscall as arch_syscall,
+        timer, uart16550,
     };
     use mm::layout::{DIRECT_MAP_BASE, KERNEL_VBASE, USER_END};
 
@@ -178,11 +289,13 @@ pub extern "C" fn kmain_x86_64(boot_info_phys: u64) -> ! {
     ));
 
     let mut brand_buf = [0u8; 48];
-    if let Some(brand) = read_cpu_brand(&mut brand_buf)
-        && !brand.is_empty()
-    {
-        uart16550::write_fmt(format_args!("x86_64: cpu brand=\"{brand}\"\n"));
-    }
+    let cpu_brand = match read_cpu_brand(&mut brand_buf) {
+        Some(brand) if !brand.is_empty() => {
+            uart16550::write_fmt(format_args!("x86_64: cpu brand=\"{brand}\"\n"));
+            brand
+        }
+        _ => "unknown",
+    };
 
     if max_basic >= 1 {
         let leaf1 = cpu::cpuid(1, 0);
@@ -412,9 +525,34 @@ pub extern "C" fn kmain_x86_64(boot_info_phys: u64) -> ! {
     ));
 
     uart16550::write_str("vibeOS x86_64: phase4 ok\n");
-    uart16550::write_str("x86_64: entering idle hlt loop\n");
 
-    loop {
-        cpu::hlt();
+    // 17. Wire COM1 RX IRQ (ISA IRQ 4 -> vector 0x44) via IOAPIC for tickless shell input.
+    const COM1_IRQ: u8 = 4;
+    const COM1_VEC: u8 = 0x44;
+    idt::register_irq_handler(COM1_VEC, uart16550::handle_rx_irq);
+    if let Err(e) = apic::route_isa_irq(COM1_IRQ, COM1_VEC, bsp_apic_id, &madt) {
+        fail("apic::route_isa_irq", e);
     }
+    uart16550::enable_rx_irq();
+    uart16550::write_str("x86_64: uart rx irq ready\n");
+
+    // 18. Verify real VirtIO-PCI 1.0 split-virtqueue transactions (RNG entropy & GPU display info).
+    if !pci_summary.rng_ok || pci_summary.rng_bytes_len == 0 {
+        fail("virtio-rng", "entropy request failed or returned 0 bytes");
+    }
+    let rng_n = pci_summary.rng_bytes_len.min(pci_summary.rng_sample.len());
+    uart16550::write_fmt(format_args!("x86_64: virtio-rng entropy ok (bytes={rng_n} hex="));
+    write_hex_bytes(&pci_summary.rng_sample[..rng_n]);
+    uart16550::write_str(")\n");
+
+    if !pci_summary.gpu_ok {
+        fail("virtio-gpu", "GET_DISPLAY_INFO transaction failed");
+    }
+    uart16550::write_fmt(format_args!(
+        "x86_64: virtio-gpu display_info ok ({}x{})\n",
+        pci_summary.gpu_width, pci_summary.gpu_height
+    ));
+
+    uart16550::write_str("vibeOS x86_64: phase5 ok\n");
+    x86_64_serial_shell(cpu_brand, boot_info.total_ram_bytes / (1024 * 1024))
 }
