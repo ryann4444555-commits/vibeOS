@@ -42,6 +42,7 @@ pub static TESTS: &[Test] = &[
 /// replaces (`libs/ssh/src/tests/residue.rs`, `libs/ssh/tests/erasure_layers.rs` and
 /// `transport`'s unit tests on the host). The suite runs one test at a time, so the
 /// process-wide counters move only for this one.
+#[cfg(target_arch = "aarch64")]
 fn session_residue() {
     use core::sync::atomic::Ordering::Relaxed;
     use vibe_crypto::testing::{copy_dead_stack, paint_stack};
@@ -96,6 +97,11 @@ fn session_residue() {
         total += found.len();
     }
     check_eq!(total, 0);
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn session_residue() {
+    println!("  session_residue: skipped (copy_dead_stack is aarch64-only)");
 }
 
 const PORT: u16 = 2201;

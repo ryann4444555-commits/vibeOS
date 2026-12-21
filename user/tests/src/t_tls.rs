@@ -265,6 +265,7 @@ fn recorded_session() {
 /// generation (`vibe_tls::testing`; the host test is `libs/tls/src/tests/residue.rs`). The
 /// scrub count is checked too: each layer hides another's removal from the residue check alone
 /// (`libs/tls/tests/erasure_layers.rs` on the host).
+#[cfg(target_arch = "aarch64")]
 fn record_key_residue() {
     use core::sync::atomic::Ordering::Relaxed;
     use vibe_crypto::testing::{STACK_SCRUBS, copy_dead_stack, paint_stack};
@@ -316,6 +317,11 @@ fn record_key_residue() {
             }
         }
     }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn record_key_residue() {
+    println!("  record_key_residue: skipped (copy_dead_stack is aarch64-only)");
 }
 
 fn trust_store() {
