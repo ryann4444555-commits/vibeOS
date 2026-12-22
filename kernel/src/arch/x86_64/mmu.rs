@@ -169,6 +169,99 @@ impl FrameAllocator {
         self.free_frames = free_frames;
     }
 
+    /// Reserves `[start, start + len)` (page-aligned outward) out of usable RAM regions so
+    /// boot modules / initrd are never overwritten by `alloc_frame()`.
+    fn reserve_range(&mut self, start: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let r_start = align_down(start, PAGE_SIZE);
+        let r_end = match start.checked_add(len) {
+            Some(e) => align_up(e, PAGE_SIZE),
+            None => u64::MAX,
+        };
+        if r_start >= r_end {
+            return;
+        }
+
+        let mut i = 0usize;
+        while i < self.count {
+            let reg = self.regions[i];
+            let reg_start = reg.start;
+            let reg_end = reg.start.saturating_add(reg.len);
+            if r_end <= reg_start || r_start >= reg_end {
+                i += 1;
+                continue;
+            }
+            if r_start <= reg_start && r_end >= reg_end {
+                // Entire region covered: remove by shifting left.
+                let mut j = i;
+                while j + 1 < self.count {
+                    self.regions[j] = self.regions[j + 1];
+                    j += 1;
+                }
+                self.count -= 1;
+                continue;
+            } else if r_start <= reg_start {
+                self.regions[i] = RamRegion {
+                    start: r_end,
+                    len: reg_end - r_end,
+                };
+            } else if r_end >= reg_end {
+                self.regions[i] = RamRegion {
+                    start: reg_start,
+                    len: r_start - reg_start,
+                };
+            } else if self.count < MAX_RAM_REGIONS {
+                // Split into [reg_start, r_start) and [r_end, reg_end).
+                self.regions[i] = RamRegion {
+                    start: reg_start,
+                    len: r_start - reg_start,
+                };
+                let mut j = self.count;
+                while j > i + 1 {
+                    self.regions[j] = self.regions[j - 1];
+                    j -= 1;
+                }
+                self.regions[i + 1] = RamRegion {
+                    start: r_end,
+                    len: reg_end - r_end,
+                };
+                self.count += 1;
+                i += 1;
+            } else {
+                // Out of split slots: keep the larger half conservatively.
+                let left = r_start - reg_start;
+                let right = reg_end - r_end;
+                self.regions[i] = if left >= right {
+                    RamRegion {
+                        start: reg_start,
+                        len: left,
+                    }
+                } else {
+                    RamRegion {
+                        start: r_end,
+                        len: right,
+                    }
+                };
+            }
+            i += 1;
+        }
+
+        // Recompute cursor and free frame count.
+        let mut total = 0usize;
+        for idx in 0..self.count {
+            total = total.saturating_add((self.regions[idx].len / PAGE_SIZE) as usize);
+        }
+        self.free_frames = total;
+        self.cursor_idx = 0;
+        self.cursor_phys = if self.count > 0 {
+            self.regions[0].start
+        } else {
+            0
+        };
+    }
+
     fn alloc_frame(&mut self) -> Option<u64> {
         while self.cursor_idx < self.count {
             let r = self.regions[self.cursor_idx];
@@ -217,10 +310,58 @@ pub fn phys_to_virt(phys: u64) -> u64 {
     DIRECT_MAP_BASE as u64 + phys
 }
 
-/// Returns the physical address of the active kernel PML4 (used by APs in `smp.rs`).
+/// Returns the active kernel PML4 physical address (used by APs and user PML4 cloning).
 #[inline]
 pub fn kernel_cr3() -> u64 {
     KERNEL_CR3.load(Ordering::Acquire)
+}
+
+/// Returns the exclusive physical end address of the active direct map.
+#[inline]
+pub fn direct_map_end() -> u64 {
+    DIRECT_MAP_END.load(Ordering::Acquire)
+}
+
+/// Allocates a fresh isolated user PML4 with the kernel upper half (`256..512`) cloned from
+/// `kernel_cr3()` and the user lower half (`0..256`) zeroed.
+pub fn create_user_pml4() -> Result<u64, &'static str> {
+    let kcr3 = kernel_cr3();
+    if kcr3 == 0 {
+        return Err("mmu: kernel CR3 not initialized");
+    }
+    let user_pml4 = alloc_frame().ok_or("mmu: out of frames for user PML4")?;
+    let src = phys_to_virt(kcr3) as *const u64;
+    let dst = phys_to_virt(user_pml4) as *mut u64;
+    // SAFETY: both `kcr3` and `user_pml4` are valid 4 KiB-aligned PML4 frames mapped via the
+    // direct map. Lower half (`0..256`) remains zeroed from `alloc_frame()`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.add(256), dst.add(256), 256);
+    }
+    Ok(user_pml4)
+}
+
+/// Switches the active address space by writing `pml4_phys` to `CR3`.
+///
+/// # Safety
+/// `pml4_phys` must be a valid 4 KiB-aligned PML4 physical address whose upper half identically
+/// maps the executing kernel, stacks, descriptor tables, and direct map.
+#[inline]
+pub unsafe fn switch_cr3(pml4_phys: u64) {
+    // SAFETY: caller guarantees `pml4_phys` shares the active kernel upper-half mappings.
+    unsafe { cpu::write_cr3(pml4_phys) };
+}
+
+/// Clears the lower-half user entries (`0..256`) of an isolated user PML4.
+pub fn free_user_pml4_lower(pml4_phys: u64) {
+    if pml4_phys == 0 || pml4_phys == kernel_cr3() {
+        return;
+    }
+    let pml4 = phys_to_virt(pml4_phys) as *mut u64;
+    // SAFETY: `pml4_phys` is a distinct user PML4 allocated by `create_user_pml4()`, mapped via
+    // the direct map; clearing entries `0..256` leaves kernel upper-half entries untouched.
+    unsafe {
+        core::ptr::write_bytes(pml4, 0, 256);
+    }
 }
 
 /// Allocates one zeroed 4 KiB physical frame from the early frame allocator.
@@ -429,20 +570,42 @@ pub fn init(boot_info: &BootInfo) -> Result<usize, &'static str> {
     }
 
     // Seed early frame allocator from PVH RAM regions, reserving everything up to `k_phys_end`
-    // (covers IVT/BDA/EBDA, PVH structures, AP trampoline/mailbox, .boot, and the kernel image).
-    FRAME_ALLOC.lock().seed(boot_info, k_phys_end);
+    // (covers IVT/BDA/EBDA, PVH structures, AP trampoline/mailbox, .boot, and the kernel image),
+    // plus the PVH modlist table and every boot module (initrd) so `alloc_frame` never overwrites them.
+    {
+        let mut fa = FRAME_ALLOC.lock();
+        fa.seed(boot_info, k_phys_end);
+        if boot_info.modlist_paddr != 0 && boot_info.nr_modules > 0 {
+            let modlist_len = (boot_info.nr_modules as u64).saturating_mul(32);
+            fa.reserve_range(boot_info.modlist_paddr, modlist_len);
+            let mut idx = 0u32;
+            while idx < boot_info.nr_modules {
+                if let Some(m) = super::pvh::module_at(boot_info, idx) {
+                    fa.reserve_range(m.paddr, m.size);
+                }
+                idx += 1;
+            }
+        }
+    }
     PT_PAGES_ALLOCATED.store(0, Ordering::Relaxed);
 
     let pml4_phys = alloc_pt_frame()?;
 
-    // 1. Direct map covering all usable RAM (plus at least 1 GiB for low BIOS/ACPI), capped at
-    //    4 GiB, mapped RW+NX with 2 MiB huge pages.
+    // 1. Direct map covering all usable RAM (plus at least 1 GiB for low BIOS/ACPI and any PVH
+    //    modules), capped at 4 GiB, mapped RW+NX with 2 MiB huge pages.
     let mut max_end = BOOT_DIRECT_MAP_LIMIT;
     for r in boot_info.ram() {
         max_end = max_end.max(r.start.saturating_add(r.len));
     }
     if boot_info.rsdp_paddr != 0 {
         max_end = max_end.max(boot_info.rsdp_paddr.saturating_add(PAGE_SIZE));
+    }
+    let mut mod_idx = 0u32;
+    while mod_idx < boot_info.nr_modules {
+        if let Some(m) = super::pvh::module_at(boot_info, mod_idx) {
+            max_end = max_end.max(m.paddr.saturating_add(m.size));
+        }
+        mod_idx += 1;
     }
     let dm_end = align_up(max_end, HUGE_PAGE_2M).min(MAX_DIRECT_MAP_BYTES);
 

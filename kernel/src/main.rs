@@ -167,6 +167,52 @@ fn write_hex_bytes(bytes: &[u8]) {
 }
 
 #[cfg(target_arch = "x86_64")]
+fn run_initrd_elf(
+    img_bytes: &[u8],
+    path: &str,
+    pid: u64,
+    expected_exit: i64,
+) -> Result<(), &'static str> {
+    use arch::x86_64::syscall as arch_syscall;
+
+    let elf_bytes = proc::elf::find_in_image(img_bytes, path)?;
+    let parsed = proc::elf::parse_x86_64(elf_bytes)?;
+    let ring3_segs: [arch_syscall::Ring3Segment<'_>; proc::elf::MAX_X86_64_SEGS] =
+        core::array::from_fn(|i| {
+            if i < parsed.seg_count {
+                let s = &parsed.segs[i];
+                arch_syscall::Ring3Segment {
+                    vaddr: s.vaddr,
+                    memsz: s.memsz,
+                    data: &elf_bytes[s.file_off..s.file_off + s.filesz],
+                    writable: s.is_writable(),
+                    executable: s.is_executable(),
+                }
+            } else {
+                arch_syscall::Ring3Segment {
+                    vaddr: 0,
+                    memsz: 0,
+                    data: &[],
+                    writable: false,
+                    executable: false,
+                }
+            }
+        });
+    const USER_STACK_TOP: u64 = 0x0000_0000_0080_0000;
+    let exit_code = arch_syscall::exec_elf_in_pml4(
+        parsed.entry,
+        &ring3_segs[..parsed.seg_count],
+        USER_STACK_TOP,
+        pid,
+        path.as_bytes(),
+    )?;
+    if exit_code != expected_exit {
+        return Err("unexpected initrd ELF exit code");
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
 fn x86_64_serial_shell(cpu_brand: &str, total_ram_mib: u64) -> ! {
     use arch::x86_64::{cpu, mmu, pci, smp, uart16550};
 
@@ -192,12 +238,20 @@ fn x86_64_serial_shell(cpu_brand: &str, total_ram_mib: u64) -> ! {
                 match cmd {
                     b"" => {}
                     b"help" => {
-                        uart16550::write_str("commands: help info cpus mem pci rng gpu halt\n");
+                        uart16550::write_str(
+                            "commands: help info cpus mem pci rng gpu halt poweroff\n",
+                        );
                     }
                     b"info" => {
-                        uart16550::write_fmt(format_args!(
-                            "vibeOS x86_64 phase5 arch=x86_64 cpu=\"{cpu_brand}\"\n"
-                        ));
+                        match pci::last_summary() {
+                            Some(s) => uart16550::write_fmt(format_args!(
+                                "vibeOS x86_64 phase6 arch=x86_64 cpu=\"{cpu_brand}\" gpu_fb={} ({}x{})\n",
+                                s.gpu_fb_ok, s.gpu_fb_width, s.gpu_fb_height
+                            )),
+                            None => uart16550::write_fmt(format_args!(
+                                "vibeOS x86_64 phase6 arch=x86_64 cpu=\"{cpu_brand}\"\n"
+                            )),
+                        }
                     }
                     b"cpus" => {
                         uart16550::write_fmt(format_args!(
@@ -232,8 +286,12 @@ fn x86_64_serial_shell(cpu_brand: &str, total_ram_mib: u64) -> ! {
                     b"gpu" => match pci::last_summary() {
                         Some(s) if s.gpu_ok => {
                             uart16550::write_fmt(format_args!(
-                                "gpu: {}x{}\n",
-                                s.gpu_width, s.gpu_height
+                                "gpu: {}x{} fb_ok={} fb={}x{}\n",
+                                s.gpu_width,
+                                s.gpu_height,
+                                s.gpu_fb_ok,
+                                s.gpu_fb_width,
+                                s.gpu_fb_height
                             ));
                         }
                         _ => uart16550::write_str("gpu: unavailable\n"),
@@ -241,6 +299,19 @@ fn x86_64_serial_shell(cpu_brand: &str, total_ram_mib: u64) -> ! {
                     b"halt" => {
                         uart16550::write_str("x86_64: halting\n");
                         cpu::hlt_forever()
+                    }
+                    b"poweroff" => {
+                        uart16550::write_str("x86_64: powering off\n");
+                        cpu::cli();
+                        // SAFETY: QEMU q35 ACPI PM1a_CNT shutdown (`0x604`) with PIIX4 fallback
+                        // (`0xB004`); writes SLP_EN | SLP_TYP to power off the virtual machine.
+                        unsafe {
+                            cpu::outw(0x604, 0x2000);
+                            cpu::outw(0xB004, 0x2000);
+                        }
+                        loop {
+                            cpu::hlt();
+                        }
                     }
                     _ => {
                         uart16550::write_str("unknown command (try help)\n");
@@ -554,5 +625,45 @@ pub extern "C" fn kmain_x86_64(boot_info_phys: u64) -> ! {
     ));
 
     uart16550::write_str("vibeOS x86_64: phase5 ok\n");
+
+    // 19. Verify VirtIO-GPU 2D framebuffer boot screen scanout + flush.
+    if !pci_summary.gpu_fb_ok {
+        fail("virtio-gpu", "2D framebuffer scanout/flush failed");
+    }
+    uart16550::write_fmt(format_args!(
+        "x86_64: virtio-gpu framebuffer ok ({}x{})\n",
+        pci_summary.gpu_fb_width, pci_summary.gpu_fb_height
+    ));
+
+    // 20. Parse PVH initrd module 0 as VIBEIMG1 and execute real rustc-linked userland ELFs
+    //     in isolated per-process PML4 address spaces.
+    let initrd_mod = match pvh::first_module(&boot_info) {
+        Some(m) => m,
+        None => fail("pvh::first_module", "no PVH initrd module attached"),
+    };
+    let initrd_slice = match pvh::module_slice(initrd_mod) {
+        Ok(s) => s,
+        Err(e) => fail("pvh::module_slice", e),
+    };
+    let entry_count = match proc::elf::image_entry_count(initrd_slice) {
+        Ok(n) => n,
+        Err(e) => fail("proc::elf::image_entry_count", e),
+    };
+    uart16550::write_fmt(format_args!(
+        "x86_64: initrd vibeimg1 ok (entries={entry_count} bytes={})\n",
+        initrd_slice.len()
+    ));
+
+    if let Err(e) = run_initrd_elf(initrd_slice, "/bin/true", 1, 0) {
+        fail("exec /bin/true", e);
+    }
+    uart16550::write_str("x86_64: exec /bin/true ok (exit=0)\n");
+
+    if let Err(e) = run_initrd_elf(initrd_slice, "/bin/false", 2, 1) {
+        fail("exec /bin/false", e);
+    }
+    uart16550::write_str("x86_64: exec /bin/false ok (exit=1)\n");
+
+    uart16550::write_str("vibeOS x86_64: phase6 ok\n");
     x86_64_serial_shell(cpu_brand, boot_info.total_ram_bytes / (1024 * 1024))
 }

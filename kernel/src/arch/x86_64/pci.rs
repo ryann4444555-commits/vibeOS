@@ -46,7 +46,14 @@ const VRING_DESC_F_WRITE: u16 = 2;
 const MAX_QUEUE_SIZE: usize = 16;
 
 const VIRTIO_GPU_CMD_GET_DISPLAY_INFO: u32 = 0x0100;
+const VIRTIO_GPU_CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
+const VIRTIO_GPU_CMD_SET_SCANOUT: u32 = 0x0103;
+const VIRTIO_GPU_CMD_RESOURCE_FLUSH: u32 = 0x0104;
+const VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
+const VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
+const VIRTIO_GPU_RESP_OK_NODATA: u32 = 0x1100;
 const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
+const VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM: u32 = 2;
 
 const VIRTIO_RESET_SPINS: usize = 2000;
 const VIRTIO_IO_SPINS: usize = 5_000_000;
@@ -135,6 +142,60 @@ struct VirtioGpuRespDisplayInfo {
     pmodes: [VirtioGpuDisplayOne; 16],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VirtioGpuResourceCreate2d {
+    hdr: VirtioGpuCtrlHdr,
+    resource_id: u32,
+    format: u32,
+    width: u32,
+    height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VirtioGpuResourceAttachBacking {
+    hdr: VirtioGpuCtrlHdr,
+    resource_id: u32,
+    nr_entries: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VirtioGpuMemEntry {
+    addr: u64,
+    length: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VirtioGpuSetScanout {
+    hdr: VirtioGpuCtrlHdr,
+    rect: VirtioGpuRect,
+    scanout_id: u32,
+    resource_id: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VirtioGpuTransferToHost2d {
+    hdr: VirtioGpuCtrlHdr,
+    rect: VirtioGpuRect,
+    offset: u64,
+    resource_id: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VirtioGpuResourceFlush {
+    hdr: VirtioGpuCtrlHdr,
+    rect: VirtioGpuRect,
+    resource_id: u32,
+    padding: u32,
+}
+
 const _: () = {
     assert!(size_of::<VirtqDesc>() == 16);
     assert!(size_of::<VirtqAvail>() == 38);
@@ -146,6 +207,12 @@ const _: () = {
     assert!(size_of::<VirtioGpuRect>() == 16);
     assert!(size_of::<VirtioGpuDisplayOne>() == 24);
     assert!(size_of::<VirtioGpuRespDisplayInfo>() == 408);
+    assert!(size_of::<VirtioGpuResourceCreate2d>() == 40);
+    assert!(size_of::<VirtioGpuResourceAttachBacking>() == 32);
+    assert!(size_of::<VirtioGpuMemEntry>() == 16);
+    assert!(size_of::<VirtioGpuSetScanout>() == 48);
+    assert!(size_of::<VirtioGpuTransferToHost2d>() == 56);
+    assert!(size_of::<VirtioGpuResourceFlush>() == 48);
     assert!(DMA_OFF_RESP + size_of::<VirtioGpuRespDisplayInfo>() <= 4096);
 };
 
@@ -163,6 +230,9 @@ pub struct PciSummary {
     pub gpu_ok: bool,
     pub gpu_width: u32,
     pub gpu_height: u32,
+    pub gpu_fb_ok: bool,
+    pub gpu_fb_width: u32,
+    pub gpu_fb_height: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -685,6 +755,431 @@ fn probe_virtio_rng_io(
     unsafe { reset_device(common_base) };
 }
 
+/// Submits a descriptor chain on queue 0 using `avail_idx` and waits for `used.idx != avail_idx`.
+unsafe fn submit_and_wait(
+    avail: *mut VirtqAvail,
+    used: *const VirtqUsed,
+    notify_virt: *mut u16,
+    avail_idx: &mut u16,
+    head: u16,
+) -> Option<u32> {
+    let slot = (*avail_idx as usize) % MAX_QUEUE_SIZE;
+    let next_idx = avail_idx.wrapping_add(1);
+    // SAFETY: caller owns the queue DMA frame and populated the descriptor chain at `head`.
+    unsafe {
+        write_volatile(&raw mut (*avail).ring[slot], head);
+        fence(Ordering::Release);
+        write_volatile(&raw mut (*avail).idx, next_idx);
+        fence(Ordering::Release);
+        write_volatile(notify_virt, 0);
+    }
+    let res = wait_used(used, *avail_idx);
+    *avail_idx = next_idx;
+    res
+}
+
+unsafe fn gpu_cmd_nodata(
+    desc: *mut VirtqDesc,
+    avail: *mut VirtqAvail,
+    used: *const VirtqUsed,
+    notify_virt: *mut u16,
+    avail_idx: &mut u16,
+    req_phys: u64,
+    req_len: u32,
+    resp_phys: u64,
+    resp_hdr: *mut VirtioGpuCtrlHdr,
+) -> bool {
+    // SAFETY: caller guarantees `req_phys..+req_len` and `resp_phys..+24` lie in the owned DMA page.
+    unsafe {
+        write_volatile(resp_hdr, VirtioGpuCtrlHdr::default());
+        write_volatile(
+            desc.add(0),
+            VirtqDesc {
+                addr: req_phys,
+                len: req_len,
+                flags: VRING_DESC_F_NEXT,
+                next: 1,
+            },
+        );
+        write_volatile(
+            desc.add(1),
+            VirtqDesc {
+                addr: resp_phys,
+                len: size_of::<VirtioGpuCtrlHdr>() as u32,
+                flags: VRING_DESC_F_WRITE,
+                next: 0,
+            },
+        );
+        let Some(ulen) = submit_and_wait(avail, used, notify_virt, avail_idx, 0) else {
+            return false;
+        };
+        if (ulen as usize) < size_of::<VirtioGpuCtrlHdr>() {
+            return false;
+        }
+        read_volatile(resp_hdr).cmd_type == VIRTIO_GPU_RESP_OK_NODATA
+    }
+}
+
+fn fill_vibeos_boot_fb(fb_frames: &[u64], fb_w: u32, fb_h: u32) {
+    let w = fb_w as usize;
+    let h = fb_h as usize;
+    let total_pixels = w * h;
+    let header_h = 36usize.min(h);
+    let panel_x0 = w / 8;
+    let panel_x1 = w.saturating_sub(w / 8);
+    let panel_y0 = h / 4;
+    let panel_y1 = h.saturating_sub(h / 6);
+
+    for p in 0..total_pixels {
+        let x = p % w;
+        let y = p / w;
+        // Dark-slate vertical gradient (#0B1220 -> #172554) in B8G8R8X8.
+        let t = (y * 255) / h.max(1);
+        let mut r = 0x0B + ((0x17 - 0x0B) * t) / 255;
+        let mut g = 0x12 + ((0x25 - 0x12) * t) / 255;
+        let mut b = 0x20 + ((0x54 - 0x20) * t) / 255;
+
+        // Top accent bar (#38BDF8).
+        if y < header_h {
+            r = 0x10;
+            g = 0x1A;
+            b = 0x2E;
+            if y + 2 >= header_h {
+                r = 0x38;
+                g = 0xBD;
+                b = 0xF8;
+            }
+            // Three window status dots.
+            if y >= 12 && y <= 22 {
+                if (16..=26).contains(&x) {
+                    r = 0xF8;
+                    g = 0x71;
+                    b = 0x71;
+                } else if (34..=44).contains(&x) {
+                    r = 0xFB;
+                    g = 0xBF;
+                    b = 0x24;
+                } else if (52..=62).contains(&x) {
+                    r = 0x34;
+                    g = 0xD3;
+                    b = 0x99;
+                }
+            }
+        } else if x >= panel_x0 && x < panel_x1 && y >= panel_y0 && y < panel_y1 {
+            // Subtle center card with cyan top border.
+            if y < panel_y0 + 3 || x == panel_x0 || x + 1 == panel_x1 || y + 1 == panel_y1 {
+                r = 0x38;
+                g = 0xBD;
+                b = 0xF8;
+            } else {
+                r = 0x0F;
+                g = 0x17;
+                b = 0x2A;
+            }
+        }
+
+        let px = ((b as u32) | ((g as u32) << 8) | ((r as u32) << 16) | 0xFF00_0000).to_le_bytes();
+        let byte_off = p * 4;
+        let frame_idx = byte_off / 4096;
+        let in_page = byte_off % 4096;
+        if let Some(&phys) = fb_frames.get(frame_idx) {
+            let dst = (mmu::phys_to_virt(phys) as *mut u8).wrapping_add(in_page);
+            // SAFETY: `phys` is an exclusively allocated 4 KiB framebuffer frame mapped RW+NX
+            // in the direct map, and `in_page` is 4-byte aligned with `in_page + 4 <= 4096`.
+            unsafe {
+                core::ptr::write_volatile(dst.cast::<u32>(), u32::from_le_bytes(px));
+            }
+        }
+    }
+}
+
+fn render_virtio_gpu_boot_fb(
+    desc: *mut VirtqDesc,
+    avail: *mut VirtqAvail,
+    used: *const VirtqUsed,
+    notify_virt: *mut u16,
+    avail_idx: &mut u16,
+    dma_phys: u64,
+    dma_virt: *mut u8,
+    disp_w: u32,
+    disp_h: u32,
+    summary: &mut PciSummary,
+) {
+    // Cap to 640x480 (300 4 KiB pages = 1.2 MiB, fits in 2 chained mem_entry pages).
+    let fb_w = disp_w.min(640);
+    let fb_h = disp_h.min(480);
+    if fb_w == 0 || fb_h == 0 {
+        return;
+    }
+    const MAX_FB_PAGES: usize = 300;
+    const ENTRIES_PER_PAGE: usize = 256; // 256 * 16B = 4096B
+
+    let fb_bytes = (fb_w as usize) * (fb_h as usize) * 4;
+    let fb_pages = (fb_bytes + 4095) / 4096;
+    if fb_pages == 0 || fb_pages > MAX_FB_PAGES {
+        return;
+    }
+
+    let mut fb_frames = [0u64; MAX_FB_PAGES];
+    for i in 0..fb_pages {
+        let Some(f) = mmu::alloc_frame() else {
+            uart16550::write_str("x86_64: virtio-gpu fb alloc failed\n");
+            return;
+        };
+        fb_frames[i] = f;
+    }
+
+    // Allocate up to 2 pages for `VirtioGpuMemEntry[]` descriptors.
+    let entry_pages = (fb_pages + ENTRIES_PER_PAGE - 1) / ENTRIES_PER_PAGE;
+    let mut ent_frames = [0u64; 2];
+    for p in 0..entry_pages {
+        let Some(f) = mmu::alloc_frame() else {
+            uart16550::write_str("x86_64: virtio-gpu mem_entry alloc failed\n");
+            return;
+        };
+        ent_frames[p] = f;
+    }
+
+    // Populate backing entries for every 4 KiB framebuffer page.
+    for i in 0..fb_pages {
+        let pg = i / ENTRIES_PER_PAGE;
+        let idx = i % ENTRIES_PER_PAGE;
+        let entry_ptr = (mmu::phys_to_virt(ent_frames[pg]) as *mut VirtioGpuMemEntry).wrapping_add(idx);
+        let len = if i + 1 == fb_pages && (fb_bytes % 4096) != 0 {
+            (fb_bytes % 4096) as u32
+        } else {
+            4096
+        };
+        // SAFETY: `ent_frames[pg]` is an owned 4 KiB frame holding up to 256 16-byte entries.
+        unsafe {
+            write_volatile(
+                entry_ptr,
+                VirtioGpuMemEntry {
+                    addr: fb_frames[i],
+                    length: len,
+                    padding: 0,
+                },
+            );
+        }
+    }
+
+    fill_vibeos_boot_fb(&fb_frames[..fb_pages], fb_w, fb_h);
+
+    let req_phys = dma_phys + DMA_OFF_REQ as u64;
+    let resp_phys = dma_phys + DMA_OFF_RESP as u64;
+    let resp_hdr = dma_virt.wrapping_add(DMA_OFF_RESP).cast::<VirtioGpuCtrlHdr>();
+    let rect = VirtioGpuRect {
+        x: 0,
+        y: 0,
+        width: fb_w,
+        height: fb_h,
+    };
+
+    // 1. RESOURCE_CREATE_2D (resource_id = 1, B8G8R8X8_UNORM).
+    // SAFETY: `DMA_OFF_REQ` fits up to 256 bytes inside the owned 4 KiB DMA page.
+    let create_ok = unsafe {
+        let cmd = dma_virt.wrapping_add(DMA_OFF_REQ).cast::<VirtioGpuResourceCreate2d>();
+        write_volatile(
+            cmd,
+            VirtioGpuResourceCreate2d {
+                hdr: VirtioGpuCtrlHdr {
+                    cmd_type: VIRTIO_GPU_CMD_RESOURCE_CREATE_2D,
+                    ..VirtioGpuCtrlHdr::default()
+                },
+                resource_id: 1,
+                format: VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
+                width: fb_w,
+                height: fb_h,
+            },
+        );
+        gpu_cmd_nodata(
+            desc,
+            avail,
+            used,
+            notify_virt,
+            avail_idx,
+            req_phys,
+            size_of::<VirtioGpuResourceCreate2d>() as u32,
+            resp_phys,
+            resp_hdr,
+        )
+    };
+    if !create_ok {
+        uart16550::write_str("x86_64: virtio-gpu RESOURCE_CREATE_2D failed\n");
+        return;
+    }
+
+    // 2. RESOURCE_ATTACH_BACKING with chained mem_entry pages.
+    // SAFETY: descriptor chain uses slots 0..(entry_pages + 2) <= 4 (< MAX_QUEUE_SIZE).
+    let attach_ok = unsafe {
+        let cmd = dma_virt
+            .wrapping_add(DMA_OFF_REQ)
+            .cast::<VirtioGpuResourceAttachBacking>();
+        write_volatile(
+            cmd,
+            VirtioGpuResourceAttachBacking {
+                hdr: VirtioGpuCtrlHdr {
+                    cmd_type: VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
+                    ..VirtioGpuCtrlHdr::default()
+                },
+                resource_id: 1,
+                nr_entries: fb_pages as u32,
+            },
+        );
+        write_volatile(resp_hdr, VirtioGpuCtrlHdr::default());
+        write_volatile(
+            desc.add(0),
+            VirtqDesc {
+                addr: req_phys,
+                len: size_of::<VirtioGpuResourceAttachBacking>() as u32,
+                flags: VRING_DESC_F_NEXT,
+                next: 1,
+            },
+        );
+        let mut remaining = fb_pages;
+        for p in 0..entry_pages {
+            let chunk = remaining.min(ENTRIES_PER_PAGE);
+            remaining -= chunk;
+            write_volatile(
+                desc.add(1 + p),
+                VirtqDesc {
+                    addr: ent_frames[p],
+                    len: (chunk * size_of::<VirtioGpuMemEntry>()) as u32,
+                    flags: VRING_DESC_F_NEXT,
+                    next: (2 + p) as u16,
+                },
+            );
+        }
+        write_volatile(
+            desc.add(1 + entry_pages),
+            VirtqDesc {
+                addr: resp_phys,
+                len: size_of::<VirtioGpuCtrlHdr>() as u32,
+                flags: VRING_DESC_F_WRITE,
+                next: 0,
+            },
+        );
+        match submit_and_wait(avail, used, notify_virt, avail_idx, 0) {
+            Some(ulen) if (ulen as usize) >= size_of::<VirtioGpuCtrlHdr>() => {
+                read_volatile(resp_hdr).cmd_type == VIRTIO_GPU_RESP_OK_NODATA
+            }
+            _ => false,
+        }
+    };
+    if !attach_ok {
+        uart16550::write_str("x86_64: virtio-gpu RESOURCE_ATTACH_BACKING failed\n");
+        return;
+    }
+
+    // 3. SET_SCANOUT (scanout_id = 0, resource_id = 1).
+    // SAFETY: `DMA_OFF_REQ` fits `VirtioGpuSetScanout` (48B).
+    let scanout_ok = unsafe {
+        let cmd = dma_virt.wrapping_add(DMA_OFF_REQ).cast::<VirtioGpuSetScanout>();
+        write_volatile(
+            cmd,
+            VirtioGpuSetScanout {
+                hdr: VirtioGpuCtrlHdr {
+                    cmd_type: VIRTIO_GPU_CMD_SET_SCANOUT,
+                    ..VirtioGpuCtrlHdr::default()
+                },
+                rect,
+                scanout_id: 0,
+                resource_id: 1,
+            },
+        );
+        gpu_cmd_nodata(
+            desc,
+            avail,
+            used,
+            notify_virt,
+            avail_idx,
+            req_phys,
+            size_of::<VirtioGpuSetScanout>() as u32,
+            resp_phys,
+            resp_hdr,
+        )
+    };
+    if !scanout_ok {
+        uart16550::write_str("x86_64: virtio-gpu SET_SCANOUT failed\n");
+        return;
+    }
+
+    // 4. TRANSFER_TO_HOST_2D.
+    // SAFETY: `DMA_OFF_REQ` fits `VirtioGpuTransferToHost2d` (56B).
+    let transfer_ok = unsafe {
+        let cmd = dma_virt
+            .wrapping_add(DMA_OFF_REQ)
+            .cast::<VirtioGpuTransferToHost2d>();
+        write_volatile(
+            cmd,
+            VirtioGpuTransferToHost2d {
+                hdr: VirtioGpuCtrlHdr {
+                    cmd_type: VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
+                    ..VirtioGpuCtrlHdr::default()
+                },
+                rect,
+                offset: 0,
+                resource_id: 1,
+                padding: 0,
+            },
+        );
+        gpu_cmd_nodata(
+            desc,
+            avail,
+            used,
+            notify_virt,
+            avail_idx,
+            req_phys,
+            size_of::<VirtioGpuTransferToHost2d>() as u32,
+            resp_phys,
+            resp_hdr,
+        )
+    };
+    if !transfer_ok {
+        uart16550::write_str("x86_64: virtio-gpu TRANSFER_TO_HOST_2D failed\n");
+        return;
+    }
+
+    // 5. RESOURCE_FLUSH.
+    // SAFETY: `DMA_OFF_REQ` fits `VirtioGpuResourceFlush` (48B).
+    let flush_ok = unsafe {
+        let cmd = dma_virt
+            .wrapping_add(DMA_OFF_REQ)
+            .cast::<VirtioGpuResourceFlush>();
+        write_volatile(
+            cmd,
+            VirtioGpuResourceFlush {
+                hdr: VirtioGpuCtrlHdr {
+                    cmd_type: VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+                    ..VirtioGpuCtrlHdr::default()
+                },
+                rect,
+                resource_id: 1,
+                padding: 0,
+            },
+        );
+        gpu_cmd_nodata(
+            desc,
+            avail,
+            used,
+            notify_virt,
+            avail_idx,
+            req_phys,
+            size_of::<VirtioGpuResourceFlush>() as u32,
+            resp_phys,
+            resp_hdr,
+        )
+    };
+    if !flush_ok {
+        uart16550::write_str("x86_64: virtio-gpu RESOURCE_FLUSH failed\n");
+        return;
+    }
+
+    summary.gpu_fb_ok = true;
+    summary.gpu_fb_width = fb_w;
+    summary.gpu_fb_height = fb_h;
+}
+
 fn probe_virtio_gpu_io(
     common_base: *mut u8,
     common_phys: u64,
@@ -718,6 +1213,7 @@ fn probe_virtio_gpu_io(
     let resp_virt = dma_virt
         .wrapping_add(DMA_OFF_RESP)
         .cast::<VirtioGpuRespDisplayInfo>();
+    let mut avail_idx = 0u16;
 
     // SAFETY: all structs fit inside the owned 4 KiB DMA page (checked by const asserts).
     let used_len = unsafe {
@@ -750,12 +1246,7 @@ fn probe_virtio_gpu_io(
                 next: 0,
             },
         );
-        write_volatile(&raw mut (*avail).ring[0], 0);
-        fence(Ordering::Release);
-        write_volatile(&raw mut (*avail).idx, 1);
-        fence(Ordering::Release);
-        write_volatile(notify_virt, 0);
-        wait_used(used, 0)
+        submit_and_wait(avail, used, notify_virt, &mut avail_idx, 0)
     };
 
     if let Some(ulen) = used_len {
@@ -777,6 +1268,20 @@ fn probe_virtio_gpu_io(
                     "x86_64: virtio-gpu queues={num_queues} feat={feat_hi:#x}_{feat_lo:08x} display={}x{} (enabled={})\n",
                     picked.rect.width, picked.rect.height, picked.enabled
                 ));
+
+                // Render live boot screen and keep device active when successful.
+                render_virtio_gpu_boot_fb(
+                    desc,
+                    avail,
+                    used,
+                    notify_virt,
+                    &mut avail_idx,
+                    dma_phys,
+                    dma_virt,
+                    picked.rect.width,
+                    picked.rect.height,
+                    summary,
+                );
             } else {
                 uart16550::write_fmt(format_args!(
                     "x86_64: virtio-gpu unexpected resp type={:#x}\n",
@@ -788,8 +1293,11 @@ fn probe_virtio_gpu_io(
         uart16550::write_str("x86_64: virtio-gpu DMA timed out\n");
     }
 
-    // SAFETY: `common_base` maps `COMMON_CFG`; reset leaves device clean.
-    unsafe { reset_device(common_base) };
+    // Leave virtio-gpu active if the boot framebuffer rendered successfully so it stays on screen.
+    if !summary.gpu_fb_ok {
+        // SAFETY: `common_base` maps `COMMON_CFG`; reset on failure leaves device clean.
+        unsafe { reset_device(common_base) };
+    }
 }
 
 fn probe_virtio_common(

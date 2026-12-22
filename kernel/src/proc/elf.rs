@@ -484,6 +484,113 @@ const SMOKE_CODE: [u8; 96] = [
     0x0F, 0x0B,
 ];
 
+/// Zero-allocation parser for the `VIBEIMG1` read-only system image (`vibe_abi::image`).
+#[cfg(target_arch = "x86_64")]
+struct VibeImgHeader {
+    entry_count: usize,
+    entries_off: usize,
+    names_off: usize,
+    names_len: usize,
+    total_size: usize,
+}
+
+#[cfg(target_arch = "x86_64")]
+fn parse_vibe_image_header(img: &[u8]) -> Result<VibeImgHeader, &'static str> {
+    use vibe_abi::image::{ENTRY_SIZE, HEADER_SIZE, Header, MAGIC, VERSION};
+
+    if img.len() < HEADER_SIZE {
+        return Err("VIBEIMG1 image smaller than header");
+    }
+    // SAFETY: `img.len() >= HEADER_SIZE` and `read_unaligned` handles arbitrary alignment.
+    let hdr = unsafe { (img.as_ptr() as *const Header).read_unaligned() };
+    if hdr.magic != MAGIC {
+        return Err("VIBEIMG1 invalid magic");
+    }
+    if hdr.version != VERSION {
+        return Err("VIBEIMG1 unsupported version");
+    }
+    let total_size = usize::try_from(hdr.total_size).map_err(|_| "VIBEIMG1 total_size overflow")?;
+    if total_size < HEADER_SIZE || total_size > img.len() {
+        return Err("VIBEIMG1 total_size out of bounds");
+    }
+    let entry_count =
+        usize::try_from(hdr.entry_count).map_err(|_| "VIBEIMG1 entry_count overflow")?;
+    let entries_off =
+        usize::try_from(hdr.entries_off).map_err(|_| "VIBEIMG1 entries_off overflow")?;
+    let entries_bytes = entry_count
+        .checked_mul(ENTRY_SIZE)
+        .ok_or("VIBEIMG1 entries size overflow")?;
+    let entries_end = entries_off
+        .checked_add(entries_bytes)
+        .ok_or("VIBEIMG1 entries end overflow")?;
+    if entries_off < HEADER_SIZE || entries_end > total_size {
+        return Err("VIBEIMG1 entries table out of bounds");
+    }
+    let names_off = usize::try_from(hdr.names_off).map_err(|_| "VIBEIMG1 names_off overflow")?;
+    let names_len = usize::try_from(hdr.names_len).map_err(|_| "VIBEIMG1 names_len overflow")?;
+    let names_end = names_off
+        .checked_add(names_len)
+        .ok_or("VIBEIMG1 names end overflow")?;
+    if names_off < HEADER_SIZE || names_end > total_size {
+        return Err("VIBEIMG1 names table out of bounds");
+    }
+    Ok(VibeImgHeader {
+        entry_count,
+        entries_off,
+        names_off,
+        names_len,
+        total_size,
+    })
+}
+
+/// Validates a `VIBEIMG1` image and returns its entry count.
+#[cfg(target_arch = "x86_64")]
+pub fn image_entry_count(img: &[u8]) -> Result<usize, &'static str> {
+    parse_vibe_image_header(img).map(|h| h.entry_count)
+}
+
+/// Looks up `name` (with or without leading `'/'`) inside a `VIBEIMG1` system image and returns
+/// a slice pointing directly into `img` (zero-copy, zero-alloc).
+#[cfg(target_arch = "x86_64")]
+pub fn find_in_image<'a>(img: &'a [u8], name: &str) -> Result<&'a [u8], &'static str> {
+    use vibe_abi::image::{ENTRY_SIZE, Entry};
+
+    let h = parse_vibe_image_header(img)?;
+    let target = name.strip_prefix('/').unwrap_or(name);
+    let names = &img[h.names_off..h.names_off + h.names_len];
+
+    for i in 0..h.entry_count {
+        let off = h.entries_off + i * ENTRY_SIZE;
+        // SAFETY: `parse_vibe_image_header` verified `entries_off + entry_count * ENTRY_SIZE <= total_size <= img.len()`,
+        // and `read_unaligned` handles arbitrary byte alignment.
+        let entry = unsafe { (img.as_ptr().add(off) as *const Entry).read_unaligned() };
+        let name_off = entry.name_off as usize;
+        let name_len = entry.name_len as usize;
+        let name_end = name_off
+            .checked_add(name_len)
+            .ok_or("VIBEIMG1 entry name overflow")?;
+        if name_end > h.names_len {
+            return Err("VIBEIMG1 entry name out of bounds");
+        }
+        let Ok(entry_name) = core::str::from_utf8(&names[name_off..name_end]) else {
+            return Err("VIBEIMG1 entry name is not valid UTF-8");
+        };
+        if entry_name == target {
+            let data_off =
+                usize::try_from(entry.data_off).map_err(|_| "VIBEIMG1 data_off overflow")?;
+            let data_size = usize::try_from(entry.size).map_err(|_| "VIBEIMG1 data size overflow")?;
+            let data_end = data_off
+                .checked_add(data_size)
+                .ok_or("VIBEIMG1 data end overflow")?;
+            if data_end > h.total_size {
+                return Err("VIBEIMG1 entry data out of bounds");
+            }
+            return Ok(&img[data_off..data_end]);
+        }
+    }
+    Err("VIBEIMG1 entry not found")
+}
+
 /// Writes a self-contained, strict W^X 2-segment `EM_X86_64` ELF64 smoke image into `buf`
 /// (`.text` R+X at `0x0000_0080_0040_0000`, `.rodata` R-only at `0x0000_0080_0040_1000`),
 /// returning the total image length in bytes.

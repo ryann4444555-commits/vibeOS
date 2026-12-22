@@ -91,6 +91,65 @@ jobs:
           PY
           done
 
+      - name: Pack x86_64 initrd system image (VIBEIMG1)
+        run: |
+          python3 - <<'PY'
+          import os, struct
+
+          ALIGN = 4096
+          MAGIC = b"VIBEIMG1"
+          VERSION = 1
+          HEADER_FMT = "<8sIIQQQQ"
+          ENTRY_FMT = "<IIQQQ"
+          assert struct.calcsize(HEADER_FMT) == 48
+          assert struct.calcsize(ENTRY_FMT) == 32
+
+          def align_up(n, a=ALIGN):
+              return (n + a - 1) // a * a
+
+          files = [
+              ("bin/true", open("target/x86_64-unknown-none/release/true", "rb").read()),
+              ("bin/false", open("target/x86_64-unknown-none/release/false", "rb").read()),
+          ]
+
+          entries_off = ALIGN
+          names_off = entries_off + len(files) * 32
+          names = bytearray()
+          name_spans = []
+          for name, _ in files:
+              b = name.encode("utf-8")
+              assert not b.startswith(b"/") and b"\x00" not in b
+              name_spans.append((len(names), len(b)))
+              names.extend(b)
+
+          data_off = align_up(names_off + len(names), ALIGN)
+          placed = []
+          entries = []
+          for (name_off, name_len), (_, data) in zip(name_spans, files):
+              entries.append(struct.pack(ENTRY_FMT, name_off, name_len, data_off, len(data), 0))
+              placed.append((data_off, data))
+              data_off = align_up(data_off + len(data), ALIGN)
+
+          total_size = max(data_off, ALIGN)
+          out = bytearray(total_size)
+          hdr = struct.pack(HEADER_FMT, MAGIC, VERSION, len(files), total_size, entries_off, names_off, len(names))
+          out[:48] = hdr
+          for i, ent in enumerate(entries):
+              off = entries_off + i * 32
+              out[off:off + 32] = ent
+          out[names_off:names_off + len(names)] = names
+          for off, data in placed:
+              out[off:off + len(data)] = data
+
+          os.makedirs("ci-artifacts", exist_ok=True)
+          out_path = "ci-artifacts/system-x86_64.img"
+          with open(out_path, "wb") as f:
+              f.write(out)
+
+          print(f"OK: packed {out_path} ({len(files)} files, {len(out)} bytes, names={[n for n, _ in files]})")
+          PY
+          ls -lh ci-artifacts/system-x86_64.img
+
       - name: Inspect x86_64 kernel ELF
         run: |
           KERNEL_ELF="target/x86_64-unknown-none/debug/vibe-kernel"
@@ -107,7 +166,7 @@ jobs:
           cp "$KERNEL_ELF" ci-artifacts/vibe-kernel-x86_64.elf
 
           set +e
-          (sleep 4; printf 'help\r'; sleep 2; printf 'info\r'; sleep 8) | timeout 14 qemu-system-x86_64 \
+          (sleep 4; printf 'help\r'; sleep 1; printf 'info\r'; sleep 1; printf 'poweroff\r'; sleep 5) | timeout 16 qemu-system-x86_64 \
             -machine q35 \
             -cpu qemu64 \
             -m 128M \
@@ -119,6 +178,7 @@ jobs:
             -device virtio-rng-pci \
             -device virtio-gpu-pci \
             -kernel "$KERNEL_ELF" \
+            -initrd ci-artifacts/system-x86_64.img \
             >"$SERIAL_LOG" 2>&1
           QEMU_RC=$?
           set -e
@@ -157,7 +217,13 @@ jobs:
             "x86_64: virtio-gpu display_info ok" \
             "vibeOS x86_64: phase5 ok" \
             "vibeOS> " \
-            "commands: help info cpus mem pci rng gpu halt"
+            "commands: help info cpus mem pci rng gpu halt" \
+            "x86_64: virtio-gpu framebuffer ok" \
+            "x86_64: initrd vibeimg1 ok" \
+            "x86_64: exec /bin/true ok (exit=0)" \
+            "x86_64: exec /bin/false ok (exit=1)" \
+            "vibeOS x86_64: phase6 ok" \
+            "x86_64: powering off"
           do
             if ! grep -Fq "$marker" "$SERIAL_LOG"; then
               echo "ERROR: Missing expected COM1 marker: $marker"
@@ -168,10 +234,10 @@ jobs:
             exit 1
           fi
 
-      - name: Upload x86_64 kernel ELF, userland ELFs, and serial log
+      - name: Upload x86_64 kernel ELF, userland ELFs, initrd, and serial log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: vibeos-x86_64-phase5
+          name: vibeos-x86_64-phase6
           path: ci-artifacts/
           if-no-files-found: warn

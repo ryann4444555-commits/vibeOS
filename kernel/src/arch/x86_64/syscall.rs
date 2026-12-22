@@ -245,7 +245,8 @@ extern "C" fn x86_64_syscall_dispatch(frame: &mut SyscallFrame) {
                 frame.rax = handle_self_test_debug_write(frame.rdi, frame.rsi) as u64;
             }
             sys::PROCESS_EXIT => {
-                SELF_TEST_EXIT_CODE.store(frame.rdi as i64, Ordering::Release);
+                let code = frame.rdi as i64;
+                SELF_TEST_EXIT_CODE.store(code, Ordering::Release);
                 let saved_rsp = SELF_TEST_SAVED_RSP.load(Ordering::Acquire);
                 if saved_rsp != 0 {
                     // SAFETY: `syscall_entry` already executed `swapgs` back to kernel `GS_BASE`,
@@ -621,6 +622,223 @@ pub fn exec_ring3_segments(
         return Err("exec_ring3_segments: unexpected exit code");
     }
     Ok(exit_code as u64)
+}
+
+/// Maps validated ELF64 segments (`segs`, strict W^X + `PTE_USER`) and a 4 KiB RW+NX user stack
+/// ending at `stack_top` into a fresh **isolated per-process PML4** (kernel upper half cloned,
+/// user lower half private), writes a valid [`vibe_abi::StartupInfo`] + `args` onto the stack,
+/// passes `&StartupInfo` in `rdi`, executes `entry` in Ring-3 via `iretq`, handles
+/// `NOP`/`DEBUG_WRITE`/`PROCESS_EXIT` through the real `syscall_entry`/`swapgs`/`sysretq` path,
+/// restores `kernel_cr3()` before returning, and returns the signed exit code.
+pub fn exec_elf_in_pml4(
+    entry: u64,
+    segs: &[Ring3Segment<'_>],
+    stack_top: u64,
+    pid: u64,
+    args: &[u8],
+) -> Result<i64, &'static str> {
+    use vibe_abi::{STARTUP_MAGIC, STARTUP_VERSION, StartupInfo};
+
+    if !is_ready_on_this_cpu() {
+        return Err("exec_elf_in_pml4: syscall MSRs not initialized on this CPU");
+    }
+    if !percpu::is_initialized() {
+        return Err("exec_elf_in_pml4: percpu GS base not initialized");
+    }
+    let kcr3 = mmu::kernel_cr3();
+    if kcr3 == 0 {
+        return Err("exec_elf_in_pml4: kernel CR3 not initialized");
+    }
+    if segs.is_empty() {
+        return Err("exec_elf_in_pml4: no segments provided");
+    }
+    if entry < 0x1000 || entry >= USER_END as u64 {
+        return Err("exec_elf_in_pml4: entry outside canonical lower half");
+    }
+    if stack_top < mmu::PAGE_SIZE + 0x1000 || stack_top > USER_END as u64 || (stack_top & 15) != 0 {
+        return Err("exec_elf_in_pml4: invalid stack_top");
+    }
+    let stack_base = stack_top - mmu::PAGE_SIZE;
+
+    let info_size = size_of::<StartupInfo>() as u64;
+    let args_len = args.len();
+    if (args_len as u64) > 512 {
+        return Err("exec_elf_in_pml4: args blob too large for 4 KiB stack");
+    }
+    // Layout at top of stack page (downward from `stack_top`):
+    //   [args_va .. args_va + args_len]  argument bytes
+    //   [info_va .. info_va + info_size] 16-byte aligned `StartupInfo`
+    //   entry `rsp = (info_va - 16) & !15 | 8` (SysV x86_64 call-entry alignment)
+    let args_va = (stack_top - (args_len as u64)) & !7u64;
+    let info_va = (args_va - info_size) & !15u64;
+    let entry_rsp = ((info_va - 16) & !15u64) + 8;
+    if entry_rsp < stack_base + 256 {
+        return Err("exec_elf_in_pml4: insufficient stack space");
+    }
+
+    if SELF_TEST_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("exec_elf_in_pml4: Ring-3 runner already active");
+    }
+
+    let user_pml4 = match mmu::create_user_pml4() {
+        Ok(p) => p,
+        Err(e) => {
+            SELF_TEST_ACTIVE.store(false, Ordering::Release);
+            return Err(e);
+        }
+    };
+
+    let mut mapped_pages = [0u64; 64];
+    let mut mapped_count = 0usize;
+    let mut stack_phys = 0u64;
+
+    let map_res = (|| -> Result<(), &'static str> {
+        for seg in segs {
+            if seg.writable && seg.executable {
+                return Err("exec_elf_in_pml4: W+X segment rejected");
+            }
+            if seg.memsz == 0 {
+                continue;
+            }
+            let filesz = seg.data.len() as u64;
+            if filesz > seg.memsz {
+                return Err("exec_elf_in_pml4: data.len() > memsz");
+            }
+            let seg_end = seg
+                .vaddr
+                .checked_add(seg.memsz)
+                .ok_or("exec_elf_in_pml4: segment address overflow")?;
+            if seg.vaddr < 0x1000 || seg_end > USER_END as u64 {
+                return Err("exec_elf_in_pml4: segment outside canonical lower half");
+            }
+
+            let mut flags = mmu::PTE_PRESENT | mmu::PTE_USER;
+            if seg.writable {
+                flags |= mmu::PTE_WRITABLE;
+            }
+            if !seg.executable {
+                flags |= mmu::PTE_NX;
+            }
+
+            let page_start = seg.vaddr & !(mmu::PAGE_SIZE - 1);
+            let page_end = (seg_end + (mmu::PAGE_SIZE - 1)) & !(mmu::PAGE_SIZE - 1);
+            let data_end = seg.vaddr + filesz;
+
+            let mut va = page_start;
+            while va < page_end {
+                if va == stack_base {
+                    return Err("exec_elf_in_pml4: segment overlaps user stack page");
+                }
+                if mapped_pages[..mapped_count].contains(&va) {
+                    return Err("exec_elf_in_pml4: overlapping segment pages");
+                }
+                if mapped_count >= mapped_pages.len() {
+                    return Err("exec_elf_in_pml4: too many segment pages");
+                }
+                let frame = mmu::alloc_frame().ok_or("exec_elf_in_pml4: out of frames")?;
+                let va_end = va + mmu::PAGE_SIZE;
+                let copy_start = seg.vaddr.max(va);
+                let copy_end = data_end.min(va_end);
+                if copy_start < copy_end {
+                    let src_off = (copy_start - seg.vaddr) as usize;
+                    let dst_off = (copy_start - va) as usize;
+                    let len = (copy_end - copy_start) as usize;
+                    // SAFETY: `frame` is a freshly zeroed 4 KiB frame mapped via the direct map;
+                    // bounds are checked by `copy_start`/`copy_end` intersections above.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            seg.data.as_ptr().add(src_off),
+                            (mmu::phys_to_virt(frame) as *mut u8).add(dst_off),
+                            len,
+                        );
+                    }
+                }
+                mmu::map_4k_in(user_pml4, va, frame, flags)?;
+                mapped_pages[mapped_count] = va;
+                mapped_count += 1;
+                va += mmu::PAGE_SIZE;
+            }
+        }
+
+        stack_phys = mmu::alloc_frame().ok_or("exec_elf_in_pml4: out of stack frames")?;
+        let stack_virt = mmu::phys_to_virt(stack_phys) as *mut u8;
+        let argc = if args.is_empty() {
+            0
+        } else {
+            args.iter().filter(|&&b| b == 0).count().max(1) as u32
+        };
+        let startup = StartupInfo {
+            magic: STARTUP_MAGIC,
+            version: STARTUP_VERSION,
+            pid,
+            args: if args_len == 0 { 0 } else { args_va },
+            args_len: args_len as u64,
+            argc,
+            handle_count: 0,
+            handles: 0,
+            stack_base,
+            stack_size: mmu::PAGE_SIZE,
+        };
+        // SAFETY: `stack_phys` is a freshly zeroed 4 KiB frame mapped via the direct map;
+        // `args_va` and `info_va` are verified to reside within `[stack_base, stack_top)`.
+        unsafe {
+            if args_len > 0 {
+                let off = (args_va - stack_base) as usize;
+                core::ptr::copy_nonoverlapping(args.as_ptr(), stack_virt.add(off), args_len);
+            }
+            let info_off = (info_va - stack_base) as usize;
+            core::ptr::write_unaligned(stack_virt.add(info_off).cast::<StartupInfo>(), startup);
+        }
+
+        mmu::map_4k_in(
+            user_pml4,
+            stack_base,
+            stack_phys,
+            mmu::PTE_PRESENT | mmu::PTE_WRITABLE | mmu::PTE_USER | mmu::PTE_NX,
+        )?;
+        Ok(())
+    })();
+
+    if let Err(e) = map_res {
+        mmu::free_user_pml4_lower(user_pml4);
+        SELF_TEST_ACTIVE.store(false, Ordering::Release);
+        return Err(e);
+    }
+
+    let syscall_stack_top =
+        (SYSCALL_STACK.0.get() as u64 + SYSCALL_STACK_SIZE as u64) & !15u64;
+    percpu::set_kernel_rsp(syscall_stack_top);
+    gdt::set_kernel_rsp0(syscall_stack_top);
+
+    SELF_TEST_WRITE_OK.store(false, Ordering::Release);
+    SELF_TEST_EXIT_CODE.store(-1, Ordering::Release);
+    SELF_TEST_SAVED_RSP.store(0, Ordering::Release);
+
+    let count_before = percpu::syscall_count();
+
+    // SAFETY: `user_pml4` clones all kernel upper-half mappings from `kcr3`, maps all validated
+    // user segments strictly W^X with `PTE_USER`, maps `[stack_base, stack_top)` RW+NX with
+    // `StartupInfo` at `info_va`, and `PROCESS_EXIT` unwinds cleanly to this stack frame.
+    unsafe {
+        mmu::switch_cr3(user_pml4);
+        ring3_selftest_enter(entry, entry_rsp, info_va, 0, SELF_TEST_SAVED_RSP.as_ptr());
+        mmu::switch_cr3(kcr3);
+    }
+
+    mmu::free_user_pml4_lower(user_pml4);
+    percpu::set_kernel_rsp(0);
+    SELF_TEST_SAVED_RSP.store(0, Ordering::Release);
+    SELF_TEST_ACTIVE.store(false, Ordering::Release);
+
+    let count_after = percpu::syscall_count();
+    let exit_code = SELF_TEST_EXIT_CODE.load(Ordering::Acquire);
+    if count_after <= count_before {
+        return Err("exec_elf_in_pml4: no syscalls observed");
+    }
+    Ok(exit_code)
 }
 
 global_asm!(

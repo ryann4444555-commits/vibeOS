@@ -56,6 +56,24 @@ struct HvmMemmapEntry {
 
 const _: () = assert!(size_of::<HvmMemmapEntry>() == 0x18);
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HvmModlistEntry {
+    paddr: u64,
+    size: u64,
+    cmdline_paddr: u64,
+    reserved: u64,
+}
+
+const _: () = assert!(size_of::<HvmModlistEntry>() == 0x20);
+
+/// Bootloader-provided module (e.g. QEMU `-initrd` `VIBEIMG1` system image).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BootModule {
+    pub paddr: u64,
+    pub size: u64,
+}
+
 /// A usable physical RAM range reported by the bootloader.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RamRegion {
@@ -153,4 +171,48 @@ pub fn parse(boot_info_phys: u64) -> Result<BootInfo, &'static str> {
         cmdline_paddr: info.cmdline_paddr,
         modlist_paddr: info.modlist_paddr,
     })
+}
+
+/// Reads PVH module `index` (`0..boot_info.nr_modules`) from `boot_info.modlist_paddr`.
+pub fn module_at(boot_info: &BootInfo, index: u32) -> Option<BootModule> {
+    if index >= boot_info.nr_modules || boot_info.modlist_paddr == 0 {
+        return None;
+    }
+    let off = (index as u64).checked_mul(size_of::<HvmModlistEntry>() as u64)?;
+    let entry_paddr = boot_info.modlist_paddr.checked_add(off)?;
+    let ptr = check_boot_range(entry_paddr, size_of::<HvmModlistEntry>()).ok()?;
+    // SAFETY: `check_boot_range` confirmed the 32-byte entry lies within the direct map.
+    let entry = unsafe { read_unaligned(ptr.cast::<HvmModlistEntry>()) };
+    if entry.paddr == 0 || entry.size == 0 {
+        return None;
+    }
+    Some(BootModule {
+        paddr: entry.paddr,
+        size: entry.size,
+    })
+}
+
+/// Returns the first PVH module (typically QEMU `-initrd`), if present.
+pub fn first_module(boot_info: &BootInfo) -> Option<BootModule> {
+    module_at(boot_info, 0)
+}
+
+/// Returns a `'static` byte slice referencing a PVH module through the kernel direct map.
+pub fn module_slice(m: BootModule) -> Result<&'static [u8], &'static str> {
+    if m.paddr == 0 || m.size == 0 {
+        return Err("pvh: empty module");
+    }
+    let end = m
+        .paddr
+        .checked_add(m.size)
+        .ok_or("pvh: module address overflow")?;
+    let limit = super::mmu::direct_map_end().max(BOOT_DIRECT_MAP_LIMIT);
+    if end > limit {
+        return Err("pvh: module extends beyond direct map");
+    }
+    let len = usize::try_from(m.size).map_err(|_| "pvh: module too large")?;
+    let ptr = (DIRECT_MAP_BASE as u64 + m.paddr) as *const u8;
+    // SAFETY: module physical range is reserved by `mmu::init`, non-zero, and checked to lie
+    // within the active direct map; the initrd stays immutable for kernel lifetime.
+    Ok(unsafe { core::slice::from_raw_parts(ptr, len) })
 }
