@@ -3,15 +3,20 @@
 
 pub mod acpi;
 pub mod apic;
+#[cfg(not(feature = "limine"))]
 pub mod boot;
 pub mod context;
 pub mod cpu;
+pub mod fbcon;
 pub mod fpu;
 pub mod gdt;
 pub mod idt;
+#[cfg(feature = "limine")]
+pub mod limine;
 pub mod mmu;
 pub mod pci;
 pub mod percpu;
+pub mod ps2;
 pub mod pvh;
 pub mod smp;
 pub mod syscall;

@@ -157,6 +157,61 @@ fn read_cpu_brand(buf: &mut [u8; 48]) -> Option<&str> {
 }
 
 #[cfg(target_arch = "x86_64")]
+fn write_both(s: &str) {
+    use arch::x86_64::{fbcon, uart16550};
+    uart16550::write_str(s);
+    if fbcon::is_ready() {
+        fbcon::write_str(s);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn write_both_byte(b: u8) {
+    use arch::x86_64::{fbcon, uart16550};
+    uart16550::write_byte(b);
+    if fbcon::is_ready() {
+        fbcon::write_byte(b);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn write_both_fmt(args: core::fmt::Arguments<'_>) {
+    use arch::x86_64::{fbcon, uart16550};
+    uart16550::write_fmt(args);
+    if fbcon::is_ready() {
+        fbcon::write_fmt(args);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn write_hex_bytes_both(bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in bytes {
+        write_both_byte(HEX[(b >> 4) as usize]);
+        write_both_byte(HEX[(b & 0x0F) as usize]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn read_input_byte_irq_wait() -> u8 {
+    use arch::x86_64::{cpu, ps2, uart16550};
+    loop {
+        cpu::cli();
+        if let Some(b) = uart16550::try_read_byte() {
+            return b;
+        }
+        if let Some(b) = ps2::try_read_byte() {
+            return b;
+        }
+        // SAFETY: `sti; hlt` executes atomically on x86_64 (the interrupt shadow covers `hlt`),
+        // preventing any lost wakeup between polling both RX rings and halting.
+        unsafe {
+            core::arch::asm!("sti", "hlt", options(nomem, nostack));
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 fn write_hex_bytes(bytes: &[u8]) {
     use arch::x86_64::uart16550;
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -214,17 +269,17 @@ fn run_initrd_elf(
 
 #[cfg(target_arch = "x86_64")]
 fn x86_64_serial_shell(cpu_brand: &str, total_ram_mib: u64) -> ! {
-    use arch::x86_64::{cpu, mmu, pci, smp, uart16550};
+    use arch::x86_64::{cpu, mmu, pci, ps2, smp};
 
-    uart16550::write_str("x86_64: entering interactive shell\n");
-    uart16550::write_str("vibeOS> ");
+    write_both("x86_64: entering interactive shell\n");
+    write_both("vibeOS> ");
 
     let mut line = [0u8; 64];
     let mut len = 0usize;
     let mut last_was_cr = false;
 
     loop {
-        let b = uart16550::read_byte_irq_wait();
+        let b = read_input_byte_irq_wait();
         if b == b'\n' && last_was_cr {
             last_was_cr = false;
             continue;
@@ -233,28 +288,28 @@ fn x86_64_serial_shell(cpu_brand: &str, total_ram_mib: u64) -> ! {
 
         match b {
             b'\r' | b'\n' => {
-                uart16550::write_str("\n");
+                write_both("\n");
                 let cmd = line[..len].trim_ascii();
                 match cmd {
                     b"" => {}
                     b"help" => {
-                        uart16550::write_str(
-                            "commands: help info cpus mem pci rng gpu halt poweroff\n",
-                        );
+                        write_both("commands: help info cpus mem pci rng gpu halt poweroff\n");
                     }
-                    b"info" => {
-                        match pci::last_summary() {
-                            Some(s) => uart16550::write_fmt(format_args!(
-                                "vibeOS x86_64 phase6 arch=x86_64 cpu=\"{cpu_brand}\" gpu_fb={} ({}x{})\n",
-                                s.gpu_fb_ok, s.gpu_fb_width, s.gpu_fb_height
-                            )),
-                            None => uart16550::write_fmt(format_args!(
-                                "vibeOS x86_64 phase6 arch=x86_64 cpu=\"{cpu_brand}\"\n"
-                            )),
-                        }
-                    }
+                    b"info" => match pci::last_summary() {
+                        Some(s) => write_both_fmt(format_args!(
+                            "vibeOS x86_64 phase7 arch=x86_64 cpu=\"{cpu_brand}\" gpu_fb={} ({}x{}) ps2_keys={}\n",
+                            s.gpu_fb_ok,
+                            s.gpu_fb_width,
+                            s.gpu_fb_height,
+                            ps2::key_count()
+                        )),
+                        None => write_both_fmt(format_args!(
+                            "vibeOS x86_64 phase7 arch=x86_64 cpu=\"{cpu_brand}\" ram={total_ram_mib}MiB ps2_keys={}\n",
+                            ps2::key_count()
+                        )),
+                    },
                     b"cpus" => {
-                        uart16550::write_fmt(format_args!(
+                        write_both_fmt(format_args!(
                             "cpus: online={} ring3_ready={}\n",
                             smp::online_cpus(),
                             smp::ring3_ready_cpus()
@@ -262,30 +317,30 @@ fn x86_64_serial_shell(cpu_brand: &str, total_ram_mib: u64) -> ! {
                     }
                     b"mem" => {
                         let free_frames = mmu::free_frames_approx();
-                        uart16550::write_fmt(format_args!(
+                        write_both_fmt(format_args!(
                             "mem: total_ram={total_ram_mib} MiB free_frames={free_frames} ({} KiB)\n",
                             free_frames.saturating_mul(4)
                         ));
                     }
                     b"pci" => match pci::last_summary() {
-                        Some(s) => uart16550::write_fmt(format_args!(
+                        Some(s) => write_both_fmt(format_args!(
                             "pci: total={} virtio={} rng={} gpu={} ecam={}\n",
                             s.total_devs, s.virtio_devs, s.virtio_rng, s.virtio_gpu, s.ecam
                         )),
-                        None => uart16550::write_str("pci: no summary\n"),
+                        None => write_both("pci: no summary\n"),
                     },
                     b"rng" => match pci::last_summary() {
                         Some(s) if s.rng_ok && s.rng_bytes_len > 0 => {
                             let n = s.rng_bytes_len.min(s.rng_sample.len());
-                            uart16550::write_fmt(format_args!("rng: {n} bytes "));
-                            write_hex_bytes(&s.rng_sample[..n]);
-                            uart16550::write_str("\n");
+                            write_both_fmt(format_args!("rng: {n} bytes "));
+                            write_hex_bytes_both(&s.rng_sample[..n]);
+                            write_both("\n");
                         }
-                        _ => uart16550::write_str("rng: unavailable\n"),
+                        _ => write_both("rng: unavailable\n"),
                     },
                     b"gpu" => match pci::last_summary() {
                         Some(s) if s.gpu_ok => {
-                            uart16550::write_fmt(format_args!(
+                            write_both_fmt(format_args!(
                                 "gpu: {}x{} fb_ok={} fb={}x{}\n",
                                 s.gpu_width,
                                 s.gpu_height,
@@ -294,14 +349,14 @@ fn x86_64_serial_shell(cpu_brand: &str, total_ram_mib: u64) -> ! {
                                 s.gpu_fb_height
                             ));
                         }
-                        _ => uart16550::write_str("gpu: unavailable\n"),
+                        _ => write_both("gpu: unavailable\n"),
                     },
                     b"halt" => {
-                        uart16550::write_str("x86_64: halting\n");
+                        write_both("x86_64: halting\n");
                         cpu::hlt_forever()
                     }
                     b"poweroff" => {
-                        uart16550::write_str("x86_64: powering off\n");
+                        write_both("x86_64: powering off\n");
                         cpu::cli();
                         // SAFETY: QEMU q35 ACPI PM1a_CNT shutdown (`0x604`) with PIIX4 fallback
                         // (`0xB004`); writes SLP_EN | SLP_TYP to power off the virtual machine.
@@ -314,23 +369,23 @@ fn x86_64_serial_shell(cpu_brand: &str, total_ram_mib: u64) -> ! {
                         }
                     }
                     _ => {
-                        uart16550::write_str("unknown command (try help)\n");
+                        write_both("unknown command (try help)\n");
                     }
                 }
                 len = 0;
-                uart16550::write_str("vibeOS> ");
+                write_both("vibeOS> ");
             }
             0x08 | 0x7F => {
                 if len > 0 {
                     len -= 1;
-                    uart16550::write_str("\x08 \x08");
+                    write_both("\x08 \x08");
                 }
             }
             0x20..=0x7E => {
                 if len < line.len() {
                     line[len] = b;
                     len += 1;
-                    uart16550::write_byte(b);
+                    write_both_byte(b);
                 }
             }
             _ => {}
@@ -338,13 +393,13 @@ fn x86_64_serial_shell(cpu_brand: &str, total_ram_mib: u64) -> ! {
     }
 }
 
-/// Rust entry point on the boot CPU for `x86_64` (Phase 2 bring-up and self-tests).
-#[cfg(target_arch = "x86_64")]
+/// Rust entry point on the boot CPU for `x86_64` (PVH direct-kernel boot path).
+#[cfg(all(target_arch = "x86_64", not(feature = "limine")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain_x86_64(boot_info_phys: u64) -> ! {
     use arch::x86_64::{
-        acpi, apic, context, cpu, fpu, idt, mmu, pci, percpu, pvh, smp, syscall as arch_syscall,
-        timer, uart16550,
+        acpi, apic, context, cpu, fbcon, fpu, idt, mmu, pci, percpu, ps2, pvh, smp,
+        syscall as arch_syscall, timer, uart16550,
     };
     use mm::layout::{DIRECT_MAP_BASE, KERNEL_VBASE, USER_END};
 
@@ -665,5 +720,171 @@ pub extern "C" fn kmain_x86_64(boot_info_phys: u64) -> ! {
     uart16550::write_str("x86_64: exec /bin/false ok (exit=1)\n");
 
     uart16550::write_str("vibeOS x86_64: phase6 ok\n");
+
+    // 21. Phase 7 bare-metal readiness: non-destructive fbcon check + i8042 PS/2 keyboard IRQ1.
+    if let Err(e) = fbcon::self_test() {
+        fail("fbcon::self_test", e);
+    }
+    uart16550::write_str("x86_64: fbcon ready\n");
+
+    idt::register_irq_handler(ps2::IRQ_VEC_PS2, ps2::handle_irq);
+    if let Err(e) = apic::route_isa_irq(1, ps2::IRQ_VEC_PS2, bsp_apic_id, &madt) {
+        fail("apic::route_isa_irq(ps2)", e);
+    }
+    match ps2::init() {
+        Ok(()) => uart16550::write_str("x86_64: ps2 keyboard ready\n"),
+        Err(e) => uart16550::write_fmt(format_args!(
+            "x86_64: ps2 keyboard ready (warn: {e})\n"
+        )),
+    }
+    uart16550::write_str("x86_64: phase7 ready (fbcon+ps2)\n");
+
     x86_64_serial_shell(cpu_brand, boot_info.total_ram_bytes / (1024 * 1024))
+}
+
+/// Rust entry point on the boot CPU for `x86_64` Limine Base Revision 3 (Legacy BIOS / UEFI ISO).
+#[cfg(all(target_arch = "x86_64", feature = "limine"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn kmain_limine() -> ! {
+    use arch::x86_64::{
+        acpi, apic, cpu, fbcon, fpu, gdt, idt, limine, mmu, percpu, ps2,
+        syscall as arch_syscall, timer, uart16550,
+    };
+
+    uart16550::init();
+
+    let fail = |stage: &str, err: &str| -> ! {
+        write_both_fmt(format_args!("x86_64: FAILED at {stage}: {err}\n"));
+        if fbcon::is_ready() {
+            fbcon::emergency_panic("vibeOS Limine Boot Failure", err, 0, 0, 0, 0, 0);
+        }
+        cpu::hlt_forever()
+    };
+
+    let data = match limine::collect() {
+        Ok(d) => d,
+        Err(e) => fail("limine::collect", e),
+    };
+
+    if let Some(fb) = data.fb {
+        fbcon::init(fb);
+    }
+
+    let vendor_bytes = cpu::cpu_vendor();
+    let vendor = core::str::from_utf8(&vendor_bytes).unwrap_or("unknown");
+    let mut brand_buf = [0u8; 48];
+    let cpu_brand = read_cpu_brand(&mut brand_buf)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    let total_ram_mib = data.boot_info.total_ram_bytes / (1024 * 1024);
+
+    write_both("vibeOS x86_64 (Limine Legacy BIOS/UEFI)\n");
+    write_both_fmt(format_args!(
+        "x86_64: cpu=\"{cpu_brand}\" vendor=\"{vendor}\" ram={total_ram_mib} MiB\n"
+    ));
+    write_both("vibeOS x86_64: limine boot ok\n");
+    if fbcon::is_ready() {
+        write_both("x86_64: fbcon ready\n");
+    } else {
+        write_both("x86_64: fbcon unavailable (headless)\n");
+    }
+
+    gdt::init();
+    idt::init();
+
+    unsafe extern "C" {
+        static __kernel_start: u8;
+        static __kernel_end: u8;
+    }
+    let k_vstart = core::ptr::addr_of!(__kernel_start) as u64;
+    let k_vend = core::ptr::addr_of!(__kernel_end) as u64;
+    let k_len = k_vend.saturating_sub(k_vstart);
+    let mut reserve = [(0u64, 0u64); 2];
+    let mut reserve_count = 0usize;
+    if k_len > 0 {
+        reserve[reserve_count] = (
+            data.kernel_phys_base,
+            data.kernel_phys_base.saturating_add(k_len),
+        );
+        reserve_count += 1;
+    }
+    if let Some((start, end)) = data.initrd_phys_range {
+        reserve[reserve_count] = (start, end);
+        reserve_count += 1;
+    }
+
+    let cr3 = match mmu::adopt_limine_cr3(
+        data.hhdm_offset,
+        data.boot_info.ram(),
+        &reserve[..reserve_count],
+    ) {
+        Ok(c) => c,
+        Err(e) => fail("mmu::adopt_limine_cr3", e),
+    };
+    write_both_fmt(format_args!(
+        "x86_64: limine cr3 adopted (cr3={cr3:#x} hhdm={:#x})\n",
+        data.hhdm_offset
+    ));
+
+    let madt = match acpi::parse(data.boot_info.rsdp_paddr) {
+        Ok(m) => m,
+        Err(e) => fail("acpi::parse", e),
+    };
+    let bsp_apic_id = match apic::init_bsp(&madt) {
+        Ok(id) => id,
+        Err(e) => fail("apic::init_bsp", e),
+    };
+    let _ = fpu::init();
+    let _ = timer::calibrate();
+    percpu::init_bsp(bsp_apic_id as u32);
+    arch_syscall::init();
+    write_both_fmt(format_args!(
+        "x86_64: acpi/apic/syscall ready (bsp_apic_id={bsp_apic_id} cpus={})\n",
+        madt.cpu_count
+    ));
+
+    const COM1_IRQ: u8 = 4;
+    const COM1_VEC: u8 = 0x44;
+    idt::register_irq_handler(COM1_VEC, uart16550::handle_rx_irq);
+    if let Err(e) = apic::route_isa_irq(COM1_IRQ, COM1_VEC, bsp_apic_id, &madt) {
+        fail("apic::route_isa_irq(uart)", e);
+    }
+    uart16550::enable_rx_irq();
+
+    idt::register_irq_handler(ps2::IRQ_VEC_PS2, ps2::handle_irq);
+    if let Err(e) = apic::route_isa_irq(1, ps2::IRQ_VEC_PS2, bsp_apic_id, &madt) {
+        fail("apic::route_isa_irq(ps2)", e);
+    }
+    match ps2::init() {
+        Ok(()) => write_both("x86_64: ps2 keyboard ready\n"),
+        Err(e) => write_both_fmt(format_args!(
+            "x86_64: ps2 keyboard ready (warn: {e})\n"
+        )),
+    }
+
+    let initrd_slice = match data.initrd_virt {
+        Some(s) => s,
+        None => fail("limine initrd", "no boot module attached"),
+    };
+    let entry_count = match proc::elf::image_entry_count(initrd_slice) {
+        Ok(n) => n,
+        Err(e) => fail("proc::elf::image_entry_count", e),
+    };
+    write_both_fmt(format_args!(
+        "x86_64: initrd vibeimg1 ok (entries={entry_count} bytes={})\n",
+        initrd_slice.len()
+    ));
+
+    if let Err(e) = run_initrd_elf(initrd_slice, "/bin/true", 1, 0) {
+        fail("exec /bin/true", e);
+    }
+    write_both("x86_64: exec /bin/true ok (exit=0)\n");
+
+    if let Err(e) = run_initrd_elf(initrd_slice, "/bin/false", 2, 1) {
+        fail("exec /bin/false", e);
+    }
+    write_both("x86_64: exec /bin/false ok (exit=1)\n");
+
+    write_both("vibeOS x86_64: phase7 iso ok\n");
+    x86_64_serial_shell(cpu_brand, total_ram_mib)
 }

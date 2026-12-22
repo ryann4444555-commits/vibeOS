@@ -150,6 +150,100 @@ jobs:
           PY
           ls -lh ci-artifacts/system-x86_64.img
 
+      - name: Build x86_64 Limine kernel (higher-half only)
+        run: |
+          cargo build -p vibe-kernel --features limine --release --target x86_64-unknown-none
+
+          LIMINE_ELF="target/x86_64-unknown-none/release/vibe-kernel"
+          mkdir -p ci-artifacts
+          cp "$LIMINE_ELF" ci-artifacts/vibe-kernel-x86_64-limine.elf
+          ls -lh ci-artifacts/vibe-kernel-x86_64-limine.elf
+          if command -v readelf >/dev/null 2>&1; then
+            echo "=== readelf vibe-kernel-x86_64-limine.elf ==="
+            readelf -W -h -l ci-artifacts/vibe-kernel-x86_64-limine.elf
+          fi
+          python3 - ci-artifacts/vibe-kernel-x86_64-limine.elf <<'PY'
+          import struct, sys
+          path = sys.argv[1]
+          data = open(path, "rb").read()
+          assert len(data) >= 64 and data[:4] == b"\x7fELF", f"{path}: not ELF"
+          assert data[4] == 2 and data[5] == 1, f"{path}: expected ELF64 LE"
+          e_type, e_machine = struct.unpack_from("<HH", data, 16)
+          assert e_machine == 62, f"{path}: expected EM_X86_64 (62), got {e_machine}"
+          e_entry, e_phoff = struct.unpack_from("<QQ", data, 24)
+          e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+          KERNEL_VBASE = 0xFFFF_FFFF_8000_0000
+          assert e_entry >= KERNEL_VBASE, f"{path}: entry {e_entry:#x} not higher-half"
+          loads = 0
+          for i in range(e_phnum):
+              off = e_phoff + i * e_phentsize
+              p_type, p_flags, _p_off, p_vaddr, _p_paddr, p_filesz, p_memsz, _p_align = struct.unpack_from("<IIQQQQQQ", data, off)
+              if p_type == 1:  # PT_LOAD
+                  loads += 1
+                  assert p_vaddr >= KERNEL_VBASE, f"{path}: PT_LOAD[{i}] vaddr {p_vaddr:#x} not higher-half"
+                  assert not ((p_flags & 2) and (p_flags & 1)), f"{path}: PT_LOAD[{i}] violates W^X (flags={p_flags:#x})"
+          assert loads > 0, f"{path}: no PT_LOAD segments"
+          print(f"OK: {path} ELF64 EM_X86_64 entry={e_entry:#x} loads={loads} higher-half=strict W^X=strict")
+          PY
+
+      - name: Build bootable Legacy BIOS + UEFI hybrid ISO (Limine)
+        run: |
+          if ! command -v xorriso >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends xorriso
+          fi
+          rm -rf /tmp/limine-bin /tmp/iso_root
+          git clone --depth=1 --branch=v8.x-binary https://github.com/limine-bootloader/limine.git /tmp/limine-bin
+
+          python3 - <<'PY'
+          import os, re
+          hdr_path = "/tmp/limine-bin/limine.h"
+          rs_path = "kernel/src/arch/x86_64/limine.rs"
+          if os.path.exists(hdr_path) and os.path.exists(rs_path):
+              hdr = open(hdr_path, "r", errors="replace").read().lower().replace("_", "")
+              rs = open(rs_path, "r", errors="replace").read().lower().replace("_", "")
+              ids = sorted(set(re.findall(r"0x[0-9a-f]{16}", rs)))
+              missing = [x for x in ids if x not in hdr and not x.startswith("0xffff") and x != "0x0000000000000000"]
+              if missing:
+                  print("WARN: hex constants in limine.rs not found verbatim in limine.h:", missing)
+              else:
+                  print(f"OK: checked {len(ids)} 64-bit hex constants against limine.h")
+          else:
+              print(f"INFO: skipping limine.h check (hdr={os.path.exists(hdr_path)} rs={os.path.exists(rs_path)})")
+          PY
+
+          make -C /tmp/limine-bin
+          mkdir -p /tmp/iso_root/boot/limine /tmp/iso_root/EFI/BOOT
+          cp ci-artifacts/vibe-kernel-x86_64-limine.elf /tmp/iso_root/boot/vibe-kernel-x86_64.elf
+          cp ci-artifacts/system-x86_64.img /tmp/iso_root/boot/system-x86_64.img
+          cp /tmp/limine-bin/limine-bios.sys /tmp/iso_root/boot/limine/
+          cp /tmp/limine-bin/limine-bios-cd.bin /tmp/iso_root/boot/limine/
+          cp /tmp/limine-bin/limine-uefi-cd.bin /tmp/iso_root/boot/limine/
+          cp /tmp/limine-bin/BOOTX64.EFI /tmp/iso_root/EFI/BOOT/
+
+          cat > /tmp/iso_root/boot/limine/limine.conf <<'EOF'
+          timeout: 1
+
+          /vibeOS x86_64 (Phase 7)
+              protocol: limine
+              kernel_path: boot():/boot/vibe-kernel-x86_64.elf
+              module_path: boot():/boot/system-x86_64.img
+          EOF
+
+          xorriso -as mkisofs \
+            -b boot/limine/limine-bios-cd.bin \
+            -no-emul-boot \
+            -boot-load-size 4 \
+            -boot-info-table \
+            --efi-boot boot/limine/limine-uefi-cd.bin \
+            -efi-boot-part \
+            --efi-boot-image \
+            --protective-msdos-label \
+            /tmp/iso_root \
+            -o ci-artifacts/vibeos-x86_64.iso
+
+          /tmp/limine-bin/limine bios-install ci-artifacts/vibeos-x86_64.iso
+          ls -lh ci-artifacts/vibeos-x86_64.iso
+
       - name: Inspect x86_64 kernel ELF
         run: |
           KERNEL_ELF="target/x86_64-unknown-none/debug/vibe-kernel"
@@ -223,7 +317,9 @@ jobs:
             "x86_64: exec /bin/true ok (exit=0)" \
             "x86_64: exec /bin/false ok (exit=1)" \
             "vibeOS x86_64: phase6 ok" \
-            "x86_64: powering off"
+            "x86_64: powering off" \
+            "x86_64: ps2 keyboard ready" \
+            "x86_64: phase7 ready (fbcon+ps2)"
           do
             if ! grep -Fq "$marker" "$SERIAL_LOG"; then
               echo "ERROR: Missing expected COM1 marker: $marker"
@@ -234,10 +330,60 @@ jobs:
             exit 1
           fi
 
-      - name: Upload x86_64 kernel ELF, userland ELFs, initrd, and serial log
+      - name: Run headless QEMU Legacy BIOS ISO smoke test (Limine)
+        run: |
+          ISO="ci-artifacts/vibeos-x86_64.iso"
+          SERIAL_LOG="ci-artifacts/serial-limine-iso.log"
+
+          set +e
+          (sleep 6; printf 'help\r'; sleep 1; printf 'poweroff\r'; sleep 5) | timeout 25 qemu-system-x86_64 \
+            -machine q35 \
+            -cpu qemu64 \
+            -m 128M \
+            -smp 2 \
+            -display none \
+            -serial stdio \
+            -no-reboot \
+            -cdrom "$ISO" \
+            -boot d \
+            >"$SERIAL_LOG" 2>&1
+          QEMU_RC=$?
+          set -e
+
+          echo "Limine ISO QEMU exit code: $QEMU_RC"
+          echo "=== Limine ISO COM1 Serial Log ==="
+          cat "$SERIAL_LOG"
+          echo "=================================="
+
+          if [ "$QEMU_RC" -ne 0 ] && [ "$QEMU_RC" -ne 124 ]; then
+            echo "ERROR: Limine ISO QEMU exited unexpectedly with status $QEMU_RC"
+            exit 1
+          fi
+
+          MISSING=0
+          for marker in \
+            "vibeOS x86_64: limine boot ok" \
+            "x86_64: fbcon ready" \
+            "x86_64: ps2 keyboard ready" \
+            "x86_64: initrd vibeimg1 ok" \
+            "x86_64: exec /bin/true ok (exit=0)" \
+            "x86_64: exec /bin/false ok (exit=1)" \
+            "vibeOS x86_64: phase7 iso ok" \
+            "x86_64: powering off"
+          do
+            if ! grep -Fq "$marker" "$SERIAL_LOG"; then
+              echo "ERROR: Missing expected Limine ISO marker: $marker"
+              MISSING=1
+            fi
+          done
+          if [ "$MISSING" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Upload x86_64 ISO, kernel ELFs, userland ELFs, initrd, and serial logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: vibeos-x86_64-phase6
+          name: vibeos-x86_64-phase7
           path: ci-artifacts/
           if-no-files-found: warn

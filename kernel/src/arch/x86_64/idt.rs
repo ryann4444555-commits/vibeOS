@@ -21,6 +21,7 @@ const GATE_INTERRUPT: u8 = 0x8E; // Present=1, DPL=0, 64-bit interrupt gate.
 const IRQ_VEC_TIMER: u8 = 0x40;
 const IRQ_VEC_RESCHED: u8 = 0x41;
 const IRQ_VEC_UART: u8 = 0x44;
+const IRQ_VEC_PS2: u8 = 0x45;
 const IRQ_VEC_SPURIOUS: u8 = 0xFF;
 
 /// Saved CPU register state passed to exception handlers. Layout matches `isr_common` below.
@@ -111,11 +112,12 @@ unsafe extern "C" {
     static irq_stub_timer: u8;
     static irq_stub_resched: u8;
     static irq_stub_uart: u8;
+    static irq_stub_ps2: u8;
     static irq_stub_spurious: u8;
 }
 
 /// Initializes and loads the IDT with handlers for exceptions 0..=31 and IRQ vectors
-/// `0x40` (timer), `0x41` (resched IPI), `0x44` (COM1 RX), and `0xFF` (spurious).
+/// `0x40` (timer), `0x41` (resched IPI), `0x44` (COM1 RX), `0x45` (PS/2 kbd), and `0xFF` (spurious).
 pub fn init() {
     if INITIALIZED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -145,6 +147,8 @@ pub fn init() {
             .set_handler(core::ptr::addr_of!(irq_stub_resched) as u64, 0);
         (*idt_ptr)[IRQ_VEC_UART as usize]
             .set_handler(core::ptr::addr_of!(irq_stub_uart) as u64, 0);
+        (*idt_ptr)[IRQ_VEC_PS2 as usize]
+            .set_handler(core::ptr::addr_of!(irq_stub_ps2) as u64, 0);
         (*idt_ptr)[IRQ_VEC_SPURIOUS as usize]
             .set_handler(core::ptr::addr_of!(irq_stub_spurious) as u64, 0);
     }
@@ -244,6 +248,18 @@ extern "C" fn x86_64_exception_handler(frame: &mut TrapFrame) {
     }
 
     let name = exception_name(frame.vector);
+    let cr2 = if frame.vector == 14 { cpu::read_cr2() } else { 0 };
+    if super::fbcon::is_ready() {
+        super::fbcon::emergency_panic(
+            "CPU EXCEPTION",
+            name,
+            frame.vector,
+            frame.error_code,
+            frame.rip,
+            frame.rsp,
+            cr2,
+        );
+    }
     uart16550::emergency_write_fmt(format_args!(
         "\n*** EXCEPTION: {} (vector {}) ***\n",
         name, frame.vector
@@ -253,7 +269,6 @@ extern "C" fn x86_64_exception_handler(frame: &mut TrapFrame) {
         frame.error_code, frame.rip, frame.cs
     ));
     if frame.vector == 14 {
-        let cr2 = cpu::read_cr2();
         uart16550::emergency_write_fmt(format_args!("  cr2={:#018x}\n", cr2));
     }
     uart16550::emergency_write_fmt(format_args!(
@@ -451,6 +466,8 @@ irq_stub_timer:    pushq $0x40; jmp irq_common
 irq_stub_resched:  pushq $0x41; jmp irq_common
 .global irq_stub_uart
 irq_stub_uart:     pushq $0x44; jmp irq_common
+.global irq_stub_ps2
+irq_stub_ps2:      pushq $0x45; jmp irq_common
 .global irq_stub_spurious
 irq_stub_spurious: pushq $0xFF; jmp irq_common
 "#,

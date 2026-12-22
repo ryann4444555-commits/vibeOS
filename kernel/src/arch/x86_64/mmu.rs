@@ -286,6 +286,7 @@ static PT_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 static KERNEL_CR3: AtomicU64 = AtomicU64::new(0);
 static IOREMAP_NEXT: AtomicU64 = AtomicU64::new(IOREMAP_BASE as u64);
 static PT_PAGES_ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_MAP_OFFSET: AtomicU64 = AtomicU64::new(DIRECT_MAP_BASE as u64);
 static DIRECT_MAP_END: AtomicU64 = AtomicU64::new(BOOT_DIRECT_MAP_LIMIT);
 
 #[inline]
@@ -307,7 +308,7 @@ const fn is_canonical(virt: u64) -> bool {
 /// Converts a physical address within the direct map to its kernel virtual address.
 #[inline]
 pub fn phys_to_virt(phys: u64) -> u64 {
-    DIRECT_MAP_BASE as u64 + phys
+    DIRECT_MAP_OFFSET.load(Ordering::Relaxed).wrapping_add(phys)
 }
 
 /// Returns the active kernel PML4 physical address (used by APs and user PML4 cloning).
@@ -666,4 +667,63 @@ pub fn init(boot_info: &BootInfo) -> Result<usize, &'static str> {
     FRAME_ALLOC.lock().alloc_limit = dm_end;
 
     Ok(PT_PAGES_ALLOCATED.load(Ordering::Relaxed))
+}
+
+/// Adopts the bootloader-installed `CR3` and HHDM offset when booted via Limine, seeding the
+/// frame allocator from `usable_regions` while reserving BIOS low memory and `reserve_ranges`.
+pub fn adopt_limine_cr3(
+    hhdm_offset: u64,
+    usable_regions: &[RamRegion],
+    reserve_ranges: &[(u64, u64)],
+) -> Result<u64, &'static str> {
+    if hhdm_offset == 0 || hhdm_offset < 0xFFFF_8000_0000_0000 {
+        return Err("mmu: invalid Limine HHDM offset");
+    }
+    let cr3 = cpu::read_cr3() & PTE_ADDR_MASK;
+    if cr3 == 0 {
+        return Err("mmu: invalid active CR3 from Limine");
+    }
+
+    DIRECT_MAP_OFFSET.store(hhdm_offset, Ordering::Release);
+    KERNEL_CR3.store(cr3, Ordering::Release);
+
+    let mut max_end = BOOT_DIRECT_MAP_LIMIT;
+    let mut temp_info = BootInfo {
+        ram_regions: [RamRegion::default(); MAX_RAM_REGIONS],
+        ram_region_count: 0,
+        total_ram_bytes: 0,
+        rsdp_paddr: 0,
+        version: 3,
+        nr_modules: 0,
+        cmdline_paddr: 0,
+        modlist_paddr: 0,
+    };
+    for r in usable_regions {
+        if temp_info.ram_region_count < MAX_RAM_REGIONS && r.len > 0 {
+            temp_info.ram_regions[temp_info.ram_region_count] = *r;
+            temp_info.ram_region_count += 1;
+            temp_info.total_ram_bytes = temp_info.total_ram_bytes.saturating_add(r.len);
+            max_end = max_end.max(r.start.saturating_add(r.len));
+        }
+    }
+    if temp_info.ram_region_count == 0 {
+        return Err("mmu: no usable RAM regions from Limine");
+    }
+    let dm_end = align_up(max_end, HUGE_PAGE_2M).min(MAX_DIRECT_MAP_BYTES);
+    DIRECT_MAP_END.store(dm_end, Ordering::Release);
+
+    // Ensure `CR0.WP` is set so ring 0 respects read-only mappings.
+    let cr0 = cpu::read_cr0() | (1 << 16);
+    // SAFETY: enabling CR0.WP enforces write protection in ring 0 without changing mode.
+    unsafe { cpu::write_cr0(cr0) };
+
+    let mut fa = FRAME_ALLOC.lock();
+    // Reserve BIOS low memory (0..1 MiB) plus kernel/initrd/page-table ranges.
+    fa.seed(&temp_info, 0x0010_0000);
+    for &(start, len) in reserve_ranges {
+        fa.reserve_range(start, len);
+    }
+    fa.alloc_limit = dm_end;
+
+    Ok(cr3)
 }

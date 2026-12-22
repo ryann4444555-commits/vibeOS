@@ -13,6 +13,8 @@ bench = false
 # In-kernel self-tests (`test` boot argument), virtio loopback tests, the kernel `gfxdemo`
 # boot mode. Enabled by `cargo xtask test` / `e2e` / `fstest`, not by `run` / `build`.
 selftest = []
+# Boot via Limine Base Revision 3 (Legacy BIOS / UEFI hybrid ISO, higher-half-only ELF64).
+limine = []
 
 [dependencies]
 vibe-abi = { workspace = true }

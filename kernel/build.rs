@@ -4,6 +4,9 @@ fn main() {
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").expect("CARGO_CFG_TARGET_ARCH");
     let script = match arch.as_str() {
         "aarch64" => "linker.ld",
+        "x86_64" if std::env::var_os("CARGO_FEATURE_LIMINE").is_some() => {
+            "linker-x86_64-limine.ld"
+        }
         "x86_64" => "linker-x86_64.ld",
         other => panic!("unsupported target architecture: {other}"),
     };
