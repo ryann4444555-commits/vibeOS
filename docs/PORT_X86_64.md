@@ -116,10 +116,15 @@ Each phase must build and pass in `qemu-system-x86_64 -accel kvm -cpu host -disp
    - Tickless zero-alloc interactive serial diagnostic shell (`vibeOS> ` commands: `help info cpus mem pci rng gpu halt`), verified in CI via scripted `help`/`info` input.
    - Strict W^X 4 KiB-aligned static userland linker script (`user/linker-x86_64.ld`); real `rustc`-linked `EM_X86_64` `ET_EXEC` ELF64 binaries `true` and `false` built with `--config profile.release.lto=false` and verified (`entry=0x400000`, `.text` R+E, `.bss` RW, `W^X=strict`).
    - CI enforces all 23 Phase 1–5 COM1 markers and uploads `vibeos-x86_64-phase5` (`vibe-kernel-x86_64.elf`, `true-x86_64.elf`, `false-x86_64.elf`, `serial-x86_64.log`).
-6. **Phase 6 — Full `init`/`sh`, VirtIO-PCI Drivers, & Graphical Desktop (QEMU + KVM)**
-   - Load and execute linked `true-x86_64.elf` / `false-x86_64.elf` (then `/bin/init` + `/bin/sh`) directly from an embedded/initrd system image via `proc::elf::parse_x86_64` and per-process PML4s.
+6. **Phase 6 — PVH Initrd `VIBEIMG1`, Isolated PML4 `/bin/true`+`/bin/false`, VirtIO-GPU 2D FB, & ACPI Poweroff** *(verified GREEN in GitHub Actions CI run `50947383757`, commit `1b6d6ef`, `-smp 2 -device virtio-rng-pci -device virtio-gpu-pci -initrd system-x86_64.img`, `QEMU exit code: 0`)*
+   - PVH module parsing (`arch/x86_64/pvh.rs`: `HvmModlistEntry`, `first_module`, `module_slice`) + `FrameAllocator::reserve_range` in `mmu.rs` protecting `-initrd` and extending the direct map.
+   - Isolated per-process PML4 helpers (`mmu::create_user_pml4`, `switch_cr3`, `free_user_pml4_lower`) and `syscall::exec_elf_in_pml4` passing valid `vibe_abi::StartupInfo` in `rdi` with `rsp % 16 == 8`.
+   - Zero-alloc `VIBEIMG1` reader (`proc/elf.rs`: `image_entry_count`, `find_in_image`), verified executing real `rustc`-linked `bin/true` (`exit=0`) and `bin/false` (`exit=1`) from `system-x86_64.img` (`5054464` bytes).
+   - Live VirtIO-GPU 2D framebuffer boot screen (`arch/x86_64/pci.rs`: `RESOURCE_CREATE_2D`, chained `RESOURCE_ATTACH_BACKING`, `SET_SCANOUT`, `TRANSFER_TO_HOST_2D`, `RESOURCE_FLUSH` at `640x480`, kept active on screen when `gpu_fb_ok == true`).
+   - Interactive shell `poweroff` command (QEMU q35 `0x604` / PIIX4 `0xB004` ACPI shutdown -> clean `QEMU exit code: 0`), all 29 CI markers, artifact `vibeos-x86_64-phase6`.
+7. **Phase 7 — Full `init`/`sh`, VirtIO-PCI Drivers, & Graphical Desktop (QEMU + KVM)**
    - Wire full `syscall::dispatch` handlers, scheduler/object/IPC glue, and MSI/MSI-X -> LAPIC vectors (`EXTRA_IRQ_HANDLERS`) for `drivers/virtio/{blk,net,gpu,input,rng}.rs`.
-   - Boot the graphical desktop (`compositor`, `terminal`, `files`, `editor`, `calc`, `monitor`, `settings`) under QEMU x86_64 + KVM (optional bare-metal Celeron 1007U drivers remain a separate follow-up: Legacy BIOS/GRUB Multiboot2, Intel AHCI `8086:1e03`, VBE/GOP `8086:0156`, USB xHCI/EHCI `8086:1e31`/`1e2d`/`1e26`, Atheros QCA8172 `1969:10a0`, AR9485 `168c:0032`, Intel HDA `8086:1e20`).
+   - Pack and boot `/bin/init`, `/bin/sh`, and the graphical desktop (`compositor`, `terminal`, `files`, `editor`, `calc`, `monitor`, `settings`) under QEMU x86_64 + KVM (optional bare-metal Celeron 1007U drivers remain a separate follow-up: Legacy BIOS/GRUB Multiboot2, Intel AHCI `8086:1e03`, VBE/GOP `8086:0156`, USB xHCI/EHCI `8086:1e31`/`1e2d`/`1e26`, Atheros QCA8172 `1969:10a0`, AR9485 `168c:0032`, Intel HDA `8086:1e20`).
 
 ---
 
@@ -136,4 +141,4 @@ To avoid swap thrashing / OOM when compiling on this host:
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
   rustup target add x86_64-unknown-none
   ```
-- **Build/CI status:** Local host has no `rustc`/`cargo`/`qemu-system-x86_64`; Phases 1–5 are verified GREEN via GitHub Actions (`.github/workflows/x86_64-ci.yml`) on mirror repo `ryann4444555-commits/vibeOS` (`vibeos-x86_64-phase5` artifact from run `50913472450` containing `vibe-kernel-x86_64.elf`, `true-x86_64.elf`, `false-x86_64.elf`, and `serial-x86_64.log`). Phases 3 and 4 were also confirmed passing on bare-metal Celeron 1007U KVM (`-smp 2`). Note: `deepocean0075-star` is shadow-flagged on GitHub, so CI runs on `ryann`.
+- **Build/CI status:** Local host has no `rustc`/`cargo`/`qemu-system-x86_64`; Phases 1–6 are verified GREEN via GitHub Actions (`.github/workflows/x86_64-ci.yml`) on mirror repo `ryann4444555-commits/vibeOS` (`vibeos-x86_64-phase6` artifact from run `50947383757` containing `vibe-kernel-x86_64.elf`, `system-x86_64.img`, `true-x86_64.elf`, `false-x86_64.elf`, and `serial-x86_64.log`). Phases 3 and 4 were also confirmed passing on bare-metal Celeron 1007U KVM (`-smp 2`). Note: `deepocean0075-star` is shadow-flagged on GitHub, so CI runs on `ryann`.
