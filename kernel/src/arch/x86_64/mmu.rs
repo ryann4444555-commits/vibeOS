@@ -379,6 +379,73 @@ pub fn free_frames_approx() -> usize {
     FRAME_ALLOC.lock().free_frames
 }
 
+/// Returns `true` if `virt` currently has a valid present mapping in `pml4_phys` (4 KiB, 2 MiB, or 1 GiB).
+fn is_mapped(pml4_phys: u64, virt: u64) -> bool {
+    if !is_canonical(virt) {
+        return false;
+    }
+    let indices = [
+        ((virt >> 39) & 0x1FF) as usize,
+        ((virt >> 30) & 0x1FF) as usize,
+        ((virt >> 21) & 0x1FF) as usize,
+        ((virt >> 12) & 0x1FF) as usize,
+    ];
+    let mut table_phys = pml4_phys;
+    for (level, &idx) in indices.iter().enumerate() {
+        let ptr = phys_to_virt(table_phys) as *const u64;
+        // SAFETY: `table_phys` is a valid 4 KiB-aligned page-table frame mapped via HHDM/direct
+        // map, and `idx < 512`.
+        let entry = unsafe { ptr.add(idx).read() };
+        if (entry & PTE_PRESENT) == 0 {
+            return false;
+        }
+        // PDPT (level 1) 1 GiB huge page or PD (level 2) 2 MiB huge page covers `virt`.
+        if (level == 1 || level == 2) && (entry & PTE_PS) != 0 {
+            return true;
+        }
+        table_phys = entry & PTE_ADDR_MASK;
+    }
+    true
+}
+
+/// Ensures physical range `[phys, phys + len)` is mapped read-only + NX (`PTE_PRESENT | PTE_NX`)
+/// in the active HHDM/direct map without replacing existing mappings (handles Limine Base Rev 3,
+/// which omits BIOS ROM / ACPI holes from HHDM).
+pub fn ensure_hhdm_mapped(phys: u64, len: u64) -> Result<(), &'static str> {
+    if len == 0 {
+        return Ok(());
+    }
+    let start = align_down(phys, PAGE_SIZE);
+    let end = align_up(
+        phys.checked_add(len)
+            .ok_or("mmu: ensure_hhdm_mapped address overflow")?,
+        PAGE_SIZE,
+    );
+    if start >= end {
+        return Ok(());
+    }
+    if end > MAX_DIRECT_MAP_BYTES {
+        return Err("mmu: ensure_hhdm_mapped range exceeds 4 GiB cap");
+    }
+
+    let _guard = PT_LOCK.lock();
+    let cr3 = kernel_cr3();
+    if cr3 == 0 {
+        return Err("mmu: kernel CR3 not initialized");
+    }
+
+    let mut pa = start;
+    while pa < end {
+        let va = phys_to_virt(pa);
+        if !is_mapped(cr3, va) {
+            map_4k_in(cr3, va, pa, PTE_PRESENT | PTE_NX)?;
+            invlpg(va);
+        }
+        pa += PAGE_SIZE;
+    }
+    Ok(())
+}
+
 /// Invalidates the TLB entry for virtual address `virt`.
 #[inline]
 pub fn invlpg(virt: u64) {
@@ -717,13 +784,19 @@ pub fn adopt_limine_cr3(
     // SAFETY: enabling CR0.WP enforces write protection in ring 0 without changing mode.
     unsafe { cpu::write_cr0(cr0) };
 
-    let mut fa = FRAME_ALLOC.lock();
-    // Reserve BIOS low memory (0..1 MiB) plus kernel/initrd/page-table ranges.
-    fa.seed(&temp_info, 0x0010_0000);
-    for &(start, len) in reserve_ranges {
-        fa.reserve_range(start, len);
+    {
+        let mut fa = FRAME_ALLOC.lock();
+        // Reserve BIOS low memory (0..1 MiB) plus kernel/initrd/page-table ranges.
+        fa.seed(&temp_info, 0x0010_0000);
+        for &(start, len) in reserve_ranges {
+            fa.reserve_range(start, len);
+        }
+        fa.alloc_limit = dm_end;
     }
-    fa.alloc_limit = dm_end;
+
+    // Ensure BIOS BDA/EBDA (`0x40E`) and BIOS ROM (`0xE0000..0xFFFFF`, incl. RSDP) are mapped
+    // in Limine's HHDM before ACPI discovery runs. (`FRAME_ALLOC` lock is already released.)
+    ensure_hhdm_mapped(0, 0x0010_0000)?;
 
     Ok(cr3)
 }

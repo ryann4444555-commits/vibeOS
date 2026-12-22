@@ -802,14 +802,11 @@ pub extern "C" fn kmain_limine() -> ! {
     let mut reserve = [(0u64, 0u64); 2];
     let mut reserve_count = 0usize;
     if k_len > 0 {
-        reserve[reserve_count] = (
-            data.kernel_phys_base,
-            data.kernel_phys_base.saturating_add(k_len),
-        );
+        reserve[reserve_count] = (data.kernel_phys_base, k_len);
         reserve_count += 1;
     }
-    if let Some((start, end)) = data.initrd_phys_range {
-        reserve[reserve_count] = (start, end);
+    if let Some((start, len)) = data.initrd_phys_range {
+        reserve[reserve_count] = (start, len);
         reserve_count += 1;
     }
 
@@ -825,6 +822,10 @@ pub extern "C" fn kmain_limine() -> ! {
         "x86_64: limine cr3 adopted (cr3={cr3:#x} hhdm={:#x})\n",
         data.hhdm_offset
     ));
+
+    for &(start, len) in &data.acpi_ranges[..data.acpi_range_count] {
+        let _ = mmu::ensure_hhdm_mapped(start, len);
+    }
 
     let madt = match acpi::parse(data.boot_info.rsdp_paddr) {
         Ok(m) => m,

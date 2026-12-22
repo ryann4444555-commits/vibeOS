@@ -17,6 +17,11 @@ const LIMINE_COMMON_MAGIC_0: u64 = 0xc7b1_dd30_df4c_8b88;
 const LIMINE_COMMON_MAGIC_1: u64 = 0x0a82_e883_a194_f07b;
 
 const LIMINE_MEMMAP_USABLE: u64 = 0;
+const LIMINE_MEMMAP_ACPI_RECLAIMABLE: u64 = 2;
+const LIMINE_MEMMAP_ACPI_NVS: u64 = 3;
+
+/// Maximum number of ACPI reclaimable/NVS physical ranges collected from Limine memmap.
+pub const MAX_ACPI_RANGES: usize = 16;
 
 /// Wrapper permitting Limine request structs containing raw response pointers in statics
 /// without `static mut`.
@@ -300,6 +305,8 @@ pub struct LimineBootData {
     pub kernel_phys_base: u64,
     pub initrd_virt: Option<&'static [u8]>,
     pub initrd_phys_range: Option<(u64, u64)>,
+    pub acpi_ranges: [(u64, u64); MAX_ACPI_RANGES],
+    pub acpi_range_count: usize,
 }
 
 /// Validates and collects Limine base-revision-3 boot responses.
@@ -337,6 +344,8 @@ pub fn collect() -> Result<LimineBootData, &'static str> {
     let mut ram_regions = [RamRegion::default(); MAX_RAM_REGIONS];
     let mut ram_region_count = 0usize;
     let mut total_ram_bytes = 0u64;
+    let mut acpi_ranges = [(0u64, 0u64); MAX_ACPI_RANGES];
+    let mut acpi_range_count = 0usize;
 
     let scan = (entry_count as usize).min(256);
     for i in 0..scan {
@@ -359,6 +368,13 @@ pub fn collect() -> Result<LimineBootData, &'static str> {
                 ram_regions[ram_region_count] = RamRegion { start: base, len: length };
                 ram_region_count += 1;
             }
+        } else if (entry_type == LIMINE_MEMMAP_ACPI_RECLAIMABLE
+            || entry_type == LIMINE_MEMMAP_ACPI_NVS)
+            && length > 0
+            && acpi_range_count < MAX_ACPI_RANGES
+        {
+            acpi_ranges[acpi_range_count] = (base, length);
+            acpi_range_count += 1;
         }
     }
     if ram_region_count == 0 {
@@ -491,5 +507,7 @@ pub fn collect() -> Result<LimineBootData, &'static str> {
         kernel_phys_base,
         initrd_virt,
         initrd_phys_range,
+        acpi_ranges,
+        acpi_range_count,
     })
 }
