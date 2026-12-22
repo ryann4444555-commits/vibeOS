@@ -186,6 +186,7 @@ fn validate_rsdp_at(phys: u64) -> Option<Rsdp> {
     if !is_readable_phys(phys, RSDP_V1_LEN) {
         return None;
     }
+    mmu::ensure_hhdm_mapped(phys, RSDP_V1_LEN as u64).ok()?;
     let ptr = mmu::phys_to_virt(phys) as *const u8;
     // SAFETY: `phys` is non-zero, low physical memory, and checked to fit within `MAX_ACPI_PHYS`
     // in the direct map. We read only the 20-byte v1 prefix before checking `revision`.
@@ -199,6 +200,7 @@ fn validate_rsdp_at(phys: u64) -> Option<Rsdp> {
         if !is_readable_phys(phys, RSDP_V2_LEN) {
             return None;
         }
+        mmu::ensure_hhdm_mapped(phys, RSDP_V2_LEN as u64).ok()?;
         // SAFETY: `phys..phys + 36` is bounds-checked above and mapped via the direct map.
         let v2_bytes = unsafe { core::slice::from_raw_parts(ptr, RSDP_V2_LEN) };
         if !checksum_ok(v2_bytes) {
@@ -266,6 +268,7 @@ fn read_validated_table(phys: u64) -> Result<(SdtHeader, *const u8), &'static st
     if !is_readable_phys(phys, hdr_len) {
         return Err("acpi: SDT header address out of range");
     }
+    mmu::ensure_hhdm_mapped(phys, hdr_len as u64)?;
     let ptr = mmu::phys_to_virt(phys) as *const u8;
     // SAFETY: `phys..phys + 36` is validated within `MAX_ACPI_PHYS` and mapped in the direct map.
     let hdr = unsafe { read_unaligned(ptr.cast::<SdtHeader>()) };
@@ -276,6 +279,7 @@ fn read_validated_table(phys: u64) -> Result<(SdtHeader, *const u8), &'static st
     if !is_readable_phys(phys, total_len) {
         return Err("acpi: SDT table extends beyond direct map limit");
     }
+    mmu::ensure_hhdm_mapped(phys, total_len as u64)?;
     // SAFETY: `phys..phys + total_len` is validated within `MAX_ACPI_PHYS` and `MAX_TABLE_LEN`.
     let bytes = unsafe { core::slice::from_raw_parts(ptr, total_len) };
     if !checksum_ok(bytes) {
@@ -307,6 +311,9 @@ fn find_table_in_sdt(
             unsafe { read_unaligned(ptr.add(entry_offset).cast::<u32>()) as u64 }
         };
         if !is_readable_phys(table_phys, hdr_len) {
+            continue;
+        }
+        if mmu::ensure_hhdm_mapped(table_phys, 4).is_err() {
             continue;
         }
         let t_ptr = mmu::phys_to_virt(table_phys) as *const u8;

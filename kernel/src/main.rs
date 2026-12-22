@@ -824,8 +824,16 @@ pub extern "C" fn kmain_limine() -> ! {
     ));
 
     for &(start, len) in &data.acpi_ranges[..data.acpi_range_count] {
-        let _ = mmu::ensure_hhdm_mapped(start, len);
+        if let Err(e) = mmu::ensure_hhdm_mapped(start, len) {
+            write_both_fmt(format_args!(
+                "x86_64: warn ensure_hhdm_mapped({start:#x}, {len:#x}): {e}\n"
+            ));
+        }
     }
+    write_both_fmt(format_args!(
+        "x86_64: limine acpi_ranges={}\n",
+        data.acpi_range_count
+    ));
 
     let madt = match acpi::parse(data.boot_info.rsdp_paddr) {
         Ok(m) => m,
